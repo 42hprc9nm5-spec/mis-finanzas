@@ -1,0 +1,6 @@
+# Nunca subir extractos ni copias reales
+*.backup
+*.xls
+*.xlsx
+*.csv
+!tests/ing-sintetico.xls
