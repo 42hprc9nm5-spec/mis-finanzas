@@ -10,6 +10,7 @@ const state = {
   tab: 'resumen',
   accounts: [], transactions: [], categories: [], rules: [], loans: [], meta: {},
   month: todayISO().slice(0, 7),
+  period: 'mes', // mes | 3m | 12m | anio
   filter: { accountId: '', categoryId: '', text: '' },
   openLoanId: null,
   importDraft: null,
@@ -121,8 +122,39 @@ function accountBalance(acc) {
     .reduce((s, t) => s + t.amount, 0);
 }
 
-function monthStats(month) {
-  const txs = state.transactions.filter((t) => t.date.startsWith(month));
+// Rango de meses 'YYYY-MM' (ambos incluidos) según el periodo elegido, terminando en el mes seleccionado.
+function periodRange(month, period) {
+  const [y, m] = month.split('-').map(Number);
+  const shift = (n) => { const d = new Date(Date.UTC(y, m - 1 - n, 1)); return d.toISOString().slice(0, 7); };
+  if (period === '3m') return { from: shift(2), to: month, months: 3 };
+  if (period === '12m') return { from: shift(11), to: month, months: 12 };
+  if (period === 'anio') return { from: `${y}-01`, to: `${y}-12`, months: 12 };
+  return { from: month, to: month, months: 1 };
+}
+
+const inRange = (dateISO, r) => dateISO.slice(0, 7) >= r.from && dateISO.slice(0, 7) <= r.to;
+
+// Parte del préstamo que te corresponde (p. ej. hipoteca al 50 % con tu pareja).
+const shareOf = (l) => (l.sharePct == null ? 100 : l.sharePct) / 100;
+const mine = (l, cents) => Math.round(cents * shareOf(l));
+
+// Cuotas previstas de cada préstamo dentro del rango, ya multiplicadas por tu parte.
+function loanPayments(range) {
+  return state.loans.map((l) => {
+    const rows = schedule(l).filter((r) => inRange(r.date, range));
+    return {
+      loan: l,
+      count: rows.length,
+      months: new Set(rows.map((r) => r.date.slice(0, 7))),
+      payment: mine(l, rows.reduce((s, r) => s + r.payment, 0)),
+      interest: mine(l, rows.reduce((s, r) => s + r.interest, 0)),
+      principal: mine(l, rows.reduce((s, r) => s + r.principal, 0)),
+    };
+  }).filter((x) => x.count > 0);
+}
+
+function monthStats(range) {
+  const txs = state.transactions.filter((t) => inRange(t.date, range));
   const byCat = new Map();
   let income = 0, expense = 0;
   for (const t of txs) {
@@ -136,7 +168,9 @@ function monthStats(month) {
   const cats = [...byCat.entries()]
     .map(([id, cents]) => ({ id, name: id ? catById(id)?.name || 'Categoría borrada' : 'Sin categoría', cents }))
     .sort((a, b) => b.cents - a.cents);
-  return { income, expense, cats, count: txs.length };
+  // Meses con movimientos: la media se calcula sobre ellos para no diluirla con meses sin datos importados.
+  const monthsWithData = new Set(txs.map((t) => t.date.slice(0, 7))).size;
+  return { income, expense, cats, count: txs.length, monthsWithData };
 }
 
 // ---------------------------------------------------------------- DOM
@@ -197,8 +231,12 @@ function go(tab) {
 function viewResumen() {
   const today = todayISO();
   const cash = state.accounts.reduce((s, a) => s + accountBalance(a), 0);
-  const debt = state.loans.reduce((s, l) => s + summary(l, today).pending, 0);
-  const stats = monthStats(state.month);
+  const debt = state.loans.reduce((s, l) => s + mine(l, summary(l, today).pending), 0);
+  const range = periodRange(state.month, state.period);
+  const stats = monthStats(range);
+  const divisor = Math.max(1, stats.monthsWithData);
+  const avg = (c) => Math.round(c / divisor);
+  const multi = range.months > 1;
   const out = [];
 
   const lastBackup = state.meta.lastBackup;
@@ -215,27 +253,50 @@ function viewResumen() {
       h('div', {}, h('small', {}, 'Saldo en cuentas'), money(cash, 'big')),
       h('div', {}, h('small', {}, 'Deuda pendiente*'), money(-debt, 'big')),
       h('div', {}, h('small', {}, 'Patrimonio neto'), money(cash - debt, 'big'))),
-    state.loans.length ? h('p', { class: 'muted' }, '* Estimada con el cuadro de amortización de cada préstamo.') : null,
+    state.loans.length ? h('p', { class: 'muted' }, '* Tu parte, estimada con el cuadro de amortización de cada préstamo.') : null,
     state.accounts.length ? h('ul', { class: 'plain' }, state.accounts.map((a) =>
       h('li', { class: 'row' }, h('span', {}, a.name), money(accountBalance(a))))) :
       h('p', {}, 'Empieza creando una cuenta en ', h('button', { class: 'link', onclick: () => go('ajustes') }, 'Ajustes'), '.'),
   ));
 
+  const PERIODS = { mes: 'Mes', '3m': 'Últimos 3 meses', '12m': 'Últimos 12 meses', anio: 'Año completo' };
   const max = Math.max(1, ...stats.cats.map((c) => c.cents));
+  const label = range.from === range.to ? range.from : `${range.from} a ${range.to}`;
   out.push(card(
-    h('div', { class: 'row' },
-      h('h2', {}, 'Mes'),
-      h('input', { type: 'month', value: state.month, onchange: (e) => { state.month = e.target.value || todayISO().slice(0, 7); render(); } })),
+    h('div', { class: 'grid2' },
+      field('Periodo', h('select', { onchange: (e) => { state.period = e.target.value; render(); } },
+        Object.entries(PERIODS).map(([k, v]) => h('option', { value: k, selected: state.period === k }, v)))),
+      field(state.period === 'anio' ? 'Año (elige cualquier mes)' : 'Hasta el mes', h('input', { type: 'month', value: state.month, onchange: (e) => { state.month = e.target.value || todayISO().slice(0, 7); render(); } }))),
+    h('p', { class: 'muted' }, label, multi ? ` · total y media al mes (sobre ${divisor} ${divisor === 1 ? 'mes' : 'meses'} con movimientos)` : ''),
     h('div', { class: 'kpis' },
-      h('div', {}, h('small', {}, 'Ingresos'), money(stats.income)),
-      h('div', {}, h('small', {}, 'Gastos'), money(-stats.expense)),
-      h('div', {}, h('small', {}, 'Ahorro'), money(stats.income - stats.expense))),
+      h('div', {}, h('small', {}, 'Ingresos'), money(stats.income), multi ? h('small', {}, `${formatEUR(avg(stats.income))}/mes`) : null),
+      h('div', {}, h('small', {}, 'Gastos'), money(-stats.expense), multi ? h('small', {}, `${formatEUR(avg(stats.expense))}/mes`) : null),
+      h('div', {}, h('small', {}, 'Ahorro'), money(stats.income - stats.expense), multi ? h('small', {}, `${formatEUR(avg(stats.income - stats.expense))}/mes`) : null)),
+    h('h2', {}, 'Gastos por categoría'),
     stats.cats.length ? h('ul', { class: 'bars' }, stats.cats.map((c) =>
       h('li', { onclick: () => { state.filter = { accountId: '', categoryId: c.id || 'none', text: '' }; go('movimientos'); } },
-        h('div', { class: 'row' }, h('span', {}, c.name), h('span', {}, formatEUR(c.cents))),
+        h('div', { class: 'row' }, h('span', {}, c.name),
+          h('span', {}, formatEUR(c.cents), multi ? h('small', { class: 'muted' }, ` · ${formatEUR(avg(c.cents))}/mes`) : null)),
         h('div', { class: 'bar' }, h('div', { style: `width:${Math.max(0, (c.cents / max) * 100).toFixed(1)}%` })))))
-      : h('p', { class: 'muted' }, 'Sin movimientos este mes.'),
+      : h('p', { class: 'muted' }, 'Sin movimientos en este periodo.'),
   ));
+
+  const lp = loanPayments(range);
+  if (lp.length) {
+    const tot = lp.reduce((a, x) => ({ payment: a.payment + x.payment, interest: a.interest + x.interest, principal: a.principal + x.principal }), { payment: 0, interest: 0, principal: 0 });
+    const loanMonths = Math.max(1, new Set(lp.flatMap((x) => [...x.months])).size);
+    const lavg = (c) => Math.round(c / loanMonths);
+    out.push(card(
+      h('h2', {}, 'Cuotas de préstamos (tu parte)'),
+      h('p', { class: 'muted' }, 'Según el cuadro de cada préstamo. Los intereses son el coste real; el capital reduce tu deuda. Las cuotas que se cargan en una cuenta importada ya aparecen también en los gastos de arriba.'),
+      h('div', { class: 'tablewrap' }, h('table', { class: 'loanpay' },
+        h('thead', {}, h('tr', {}, ['Préstamo', 'Cuota', 'Intereses', 'Capital'].map((x) => h('th', {}, x)))),
+        h('tbody', {},
+          lp.map((x) => h('tr', {}, h('td', { class: 'left' }, x.loan.name), h('td', {}, formatEUR(x.payment)), h('td', {}, formatEUR(x.interest)), h('td', {}, formatEUR(x.principal)))),
+          lp.length > 1 ? h('tr', { class: 'total' }, h('td', { class: 'left' }, 'Total'), h('td', {}, formatEUR(tot.payment)), h('td', {}, formatEUR(tot.interest)), h('td', {}, formatEUR(tot.principal))) : null,
+          multi ? h('tr', { class: 'muted' }, h('td', { class: 'left' }, 'Media al mes'), h('td', {}, formatEUR(lavg(tot.payment))), h('td', {}, formatEUR(lavg(tot.interest))), h('td', {}, formatEUR(lavg(tot.principal)))) : null))),
+    ));
+  }
   return out;
 }
 
@@ -361,6 +422,8 @@ async function applyRules(all) {
 
 // ---------------------------------------------------------------- Deudas
 
+const fmtPct = (n) => String(n == null ? 100 : n).replace('.', ',');
+
 const LOAN_KINDS = { hipoteca: 'Hipoteca', prestamo: 'Préstamo', tarjeta: 'Tarjeta / crédito', otro: 'Otra deuda' };
 
 function loanFields(l = {}) {
@@ -372,6 +435,7 @@ function loanFields(l = {}) {
     field('Interés nominal anual, TIN (%)', h('input', { name: 'annualRate', inputmode: 'decimal', required: true, value: l.annualRate != null ? String(l.annualRate).replace('.', ',') : '', placeholder: '3,25 (0 si no tiene)' })),
     field('Plazo (meses)', h('input', { name: 'termMonths', inputmode: 'numeric', required: true, value: l.termMonths || '', placeholder: '360 = 30 años' })),
     field('Fecha de la primera cuota', h('input', { type: 'date', name: 'firstPaymentDate', required: true, value: l.firstPaymentDate || '' })),
+    field('Tu parte (%)', h('input', { name: 'sharePct', inputmode: 'decimal', value: fmtPct(l.sharePct == null ? 100 : l.sharePct), placeholder: '100 (50 si es a medias)' })),
   ];
 }
 
@@ -380,8 +444,10 @@ function readLoanForm(d) {
   const rate = parseAmount(d.annualRate); // en céntimos de punto: 3,25 -> 325
   const term = parseInt(d.termMonths, 10);
   const first = parseDate(d.firstPaymentDate);
+  const share = parseAmount(d.sharePct || '100'); // 50 -> 5000
   if (!d.name.trim() || principal === null || principal <= 0 || rate === null || rate < 0 || !(term > 0) || !first) return null;
-  return { name: d.name.trim(), lender: (d.lender || '').trim(), kind: d.kind, principal, annualRate: rate / 100, termMonths: term, firstPaymentDate: first };
+  if (share === null || share <= 0 || share > 10000) return null;
+  return { name: d.name.trim(), lender: (d.lender || '').trim(), kind: d.kind, principal, annualRate: rate / 100, termMonths: term, firstPaymentDate: first, sharePct: share / 100 };
 }
 
 function viewDeudas() {
@@ -392,16 +458,16 @@ function viewDeudas() {
     state.openLoanId = null;
   }
   const out = [];
-  const total = state.loans.reduce((s, l) => s + summary(l, today).pending, 0);
-  out.push(card(h('div', { class: 'row' }, h('h2', {}, 'Deuda pendiente'), money(-total, 'big')),
+  const total = state.loans.reduce((s, l) => s + mine(l, summary(l, today).pending), 0);
+  out.push(card(h('div', { class: 'row' }, h('h2', {}, 'Tu deuda pendiente'), money(-total, 'big')),
     h('p', { class: 'muted' }, 'Estimación a partir de las condiciones de cada préstamo. Compárala de vez en cuando con lo que te diga cada entidad.')));
   for (const l of state.loans) {
     const s = summary(l, today);
     const pct = l.principal ? (1 - s.pending / l.principal) * 100 : 0;
     out.push(h('section', { class: 'card clickable', onclick: () => { state.openLoanId = l.id; render(); window.scrollTo(0, 0); } },
-      h('div', { class: 'row' }, h('strong', {}, l.name), money(-s.pending)),
-      h('div', { class: 'row muted' }, h('small', {}, `${LOAN_KINDS[l.kind] || ''}${l.lender ? ' · ' + l.lender : ''}`),
-        h('small', {}, s.next ? `Próxima cuota ${formatEUR(s.next.payment)} el ${s.next.date.split('-').reverse().join('/')}` : 'Pagado')),
+      h('div', { class: 'row' }, h('strong', {}, l.name), money(-mine(l, s.pending))),
+      h('div', { class: 'row muted' }, h('small', {}, `${LOAN_KINDS[l.kind] || ''}${l.lender ? ' · ' + l.lender : ''}${shareOf(l) < 1 ? ` · tu parte ${fmtPct(l.sharePct)} %` : ''}`),
+        h('small', {}, s.next ? `Próxima cuota ${formatEUR(mine(l, s.next.payment))} el ${s.next.date.split('-').reverse().join('/')}` : 'Pagado')),
       h('div', { class: 'bar' }, h('div', { style: `width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%` })),
       h('small', { class: 'muted' }, `${s.paidCount} de ${s.totalCount} cuotas · termina ${s.endDate ? s.endDate.slice(0, 7) : '-'}`)));
   }
@@ -409,7 +475,7 @@ function viewDeudas() {
     h('form', { class: 'grid2', onsubmit: async (e) => {
       e.preventDefault();
       const data = readLoanForm(formData(e.target));
-      if (!data) return flash('Revisa los datos del préstamo: capital, interés, plazo y fecha.', 'err');
+      if (!data) return flash('Revisa los datos del préstamo: capital, interés, plazo, fecha y tu parte (entre 0 y 100 %).', 'err');
       const loan = { id: uid(), ...data, revisions: [], extraPayments: [] };
       await db.put('loans', loan);
       state.loans.push(loan);
@@ -427,10 +493,12 @@ function loanDetail(l, today) {
   out.push(card(
     h('h2', {}, l.name),
     h('p', { class: 'muted' }, `${LOAN_KINDS[l.kind] || ''}${l.lender ? ' · ' + l.lender : ''}`),
+    shareOf(l) < 1 ? h('p', {}, `Tu parte: ${fmtPct(l.sharePct)} %. Las cifras de abajo son tu parte; el cuadro muestra el préstamo completo.`) : null,
     h('div', { class: 'kpis' },
-      h('div', {}, h('small', {}, 'Pendiente (estimado)'), money(-s.pending, 'big')),
-      h('div', {}, h('small', {}, 'Próxima cuota'), s.next ? money(-s.next.payment) : '—'),
-      h('div', {}, h('small', {}, 'Intereses pagados / totales'), h('span', {}, `${formatEUR(s.interestPaid)} / ${formatEUR(s.interestTotal)}`))),
+      h('div', {}, h('small', {}, 'Pendiente (estimado)'), money(-mine(l, s.pending), 'big'),
+        shareOf(l) < 1 ? h('small', {}, `Total préstamo: ${formatEUR(s.pending)}`) : null),
+      h('div', {}, h('small', {}, 'Próxima cuota'), s.next ? money(-mine(l, s.next.payment)) : '—'),
+      h('div', {}, h('small', {}, 'Intereses pagados / totales'), h('span', {}, `${formatEUR(mine(l, s.interestPaid))} / ${formatEUR(mine(l, s.interestTotal))}`))),
     l.bankBalance ? h('p', {}, `Según la entidad: ${formatEUR(l.bankBalance.cents)} a ${l.bankBalance.date.split('-').reverse().join('/')}. `,
       h('span', { class: 'muted' }, `Diferencia con la estimación a esa fecha: ${formatEUR(l.bankBalance.cents - summary(l, l.bankBalance.date).pending)}.`)) : null,
   ));

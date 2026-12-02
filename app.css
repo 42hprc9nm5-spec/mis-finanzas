@@ -83,3 +83,7 @@ nav {
 }
 nav button { background: none; color: var(--muted); border-radius: 0; font-weight: 500; font-size: .8rem; padding: 14px 2px; }
 nav button.active { color: var(--accent); font-weight: 700; }
+td.left, th:first-child { text-align: left; }
+tr.total td { font-weight: 700; }
+.kpis small + small { display: block; }
+.loanpay th:nth-child(2), .loanpay td:nth-child(2) { text-align: right; }

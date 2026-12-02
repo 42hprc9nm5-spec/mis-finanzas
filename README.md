@@ -26,4 +26,4 @@ Los archivos tienen que servirse por HTTPS desde cualquier alojamiento estático
 Al publicar una versión nueva, cambia `VERSION` en `sw.js`.
 
 ## Pruebas
-`node --test tests/` (lógica de importes, fechas, préstamos y CSV). `tests/ing-sintetico.xls` es un extracto inventado con el formato de ING.
+`node --test tests/unit.test.mjs` (lógica de importes, fechas, préstamos y CSV). `tests/ing-sintetico.xls` es un extracto inventado con el formato de ING.
