@@ -5,10 +5,12 @@ No tiene servidor ni dependencias de terceros: todo se guarda en IndexedDB del n
 
 ## Qué hace
 - **Cuentas** con saldo; se actualiza solo si el extracto trae columna de saldo.
-- **Importar extractos**: Excel antiguo `.xls` (formato de ING), `.xlsx` y CSV. Detecta columnas y evita duplicados al reimportar.
+- **Importar extractos**: Excel antiguo `.xls` (formato de ING), `.xlsx` y CSV. Detecta columnas, descarta duplicados exactos, avisa de posibles duplicados entre archivos distintos (mismo importe, ±3 días, concepto parecido) y comprueba que el saldo del extracto cuadra fila a fila. Cada cuenta tiene "Cuadrar con el banco".
 - **Categorías**: usa las de ING si vienen en el extracto; además, reglas por palabras ("mercadona" → Supermercado). Prioridad: tus reglas > categoría del banco > reglas de ejemplo.
 - **Resumen mensual**: ingresos, gastos por categoría y ahorro. Los traspasos entre cuentas y el redondeo no cuentan como gasto.
 - **Deudas**: cada préstamo se configura a mano (capital, TIN, plazo, primera cuota). Calcula cuadro de amortización francés, capital pendiente estimado, revisiones de tipo y amortizaciones anticipadas, y permite anotar el saldo real de la entidad para comparar.
+- **Panel visual**: saldo, patrimonio, deuda desglosada en hipoteca y préstamos, tasa de ahorro, ingresos y gastos por mes.
+- **Plan**: equilibrio 50/30/20 con gastos necesarios/prescindibles, ratio de endeudamiento, colchón, dónde recortar y simulador de pago de deudas (avalancha y bola de nieve).
 - **Copia de seguridad cifrada** (AES-256-GCM, clave derivada con PBKDF2 600.000 iteraciones).
 
 ## Limitaciones conocidas

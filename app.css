@@ -87,3 +87,36 @@ td.left, th:first-child { text-align: left; }
 tr.total td { font-weight: 700; }
 .kpis small + small { display: block; }
 .loanpay th:nth-child(2), .loanpay td:nth-child(2) { text-align: right; }
+/* --- gráficos --- */
+:root { --s1: #257de0; --s2: #f47230; --s3: #00b894; --grid: #e8e8e8; --axis: #666666; }
+@media (prefers-color-scheme: dark) { :root { --s1: #338ced; --s2: #e76624; --s3: #00a888; --grid: #2e2e2e; --axis: #9c9c9c; } }
+svg.viz { width: 100%; height: auto; display: block; margin: 6px 0; overflow: visible; }
+svg.viz .grid { stroke: var(--grid); stroke-width: 1; }
+svg.viz .axis { fill: var(--axis); font-size: 10px; font-family: inherit; }
+svg.viz .ring { stroke: var(--card); stroke-width: 2; }
+svg.ringchart { width: 76px; margin: 0; }
+svg.ringchart .track { stroke: var(--line); }
+.viz-tip { position: absolute; z-index: 10; background: var(--text); color: var(--card); padding: 6px 8px; border-radius: 8px; font-size: .8rem; pointer-events: none; max-width: 240px; }
+.viz-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: .8rem; color: var(--muted); margin: 4px 0; }
+.viz-legend .sw, .split .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 2px; }
+.tile small { color: var(--muted); }
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0; }
+.split > div { display: flex; flex-direction: column; }
+.month { display: flex; gap: 14px; align-items: center; }
+.month .kpis { flex: 1; }
+.ringwrap { position: relative; width: 76px; height: 76px; flex: none; }
+.ringlabel { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; }
+.ringlabel small { color: var(--muted); font-size: .7rem; }
+.status { margin: 6px 0; }
+.status.good span { color: var(--pos); font-weight: 700; }
+.status.bad span { color: var(--neg); font-weight: 700; }
+ol.steps { padding-left: 20px; margin: 6px 0; }
+ol.steps li { margin: 4px 0; }
+button.chip { background: var(--line); color: var(--text); font-weight: 500; font-size: .75rem; padding: 4px 8px; min-height: 0; border-radius: 999px; }
+.small { font-size: .85rem; }
+nav { grid-template-columns: repeat(5, 1fr); }
+table.wrap td, table.wrap th { white-space: normal; }
+.split small { display: flex; align-items: center; }
+html, body { overflow-x: hidden; }

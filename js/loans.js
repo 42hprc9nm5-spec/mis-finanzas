@@ -43,7 +43,7 @@ export function schedule(loan) {
     if (k === n || principalPart >= balance) principalPart = balance;
     if (principalPart < 0) principalPart = 0; // cuota menor que intereses: no debería ocurrir con datos válidos
     balance -= principalPart;
-    rows.push({ n: k, date, payment: interest + principalPart, interest, principal: principalPart, balance, rate: rate * 1200 });
+    rows.push({ n: k, date, payment: interest + principalPart, interest, principal: principalPart, balance, rate: Math.round(rate * 1200 * 1e6) / 1e6 });
   }
   return rows;
 }

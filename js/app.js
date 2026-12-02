@@ -1,7 +1,9 @@
 import * as db from './db.js';
 import { formatEUR, parseAmount, parseDate, todayISO, words, matchesPattern } from './money.js';
 import { readFile, detectHeader, guessMapping } from './parse.js';
-import { schedule, summary } from './loans.js';
+import { schedule, summary, pendingAt } from './loans.js';
+import { groupedColumns, stackedBar, lineChart, ring, legend } from './charts.js';
+import { simulatePayoff, defaultNeed } from './plan.js';
 import { encryptJSON, decryptJSON } from './crypto.js';
 
 // ---------------------------------------------------------------- estado
@@ -13,6 +15,7 @@ const state = {
   period: 'mes', // mes | 3m | 12m | anio
   filter: { accountId: '', categoryId: '', text: '' },
   openLoanId: null,
+  planExtra: 100,
   importDraft: null,
   flash: null,
 };
@@ -173,6 +176,59 @@ function monthStats(range) {
   return { income, expense, cats, count: txs.length, monthsWithData };
 }
 
+const MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+function shiftMonth(month, n) {
+  const [y, m] = month.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1 + n, 1)).toISOString().slice(0, 7);
+}
+const monthLabel = (ym) => `${MONTHS[Number(ym.slice(5)) - 1]}${ym.slice(2, 4) !== todayISO().slice(2, 4) ? ' ' + ym.slice(2, 4) : ''}`;
+
+// Ingresos y gastos de los n meses que terminan en `month`.
+function monthlySeries(month, n) {
+  const out = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const ym = shiftMonth(month, -i);
+    const st = monthStats({ from: ym, to: ym, months: 1 });
+    out.push({ ym, label: monthLabel(ym), income: st.income, expense: st.expense, count: st.count });
+  }
+  return out;
+}
+
+const isMortgage = (l) => l.kind === 'hipoteca';
+function debtSplit(dateISO) {
+  let mortgage = 0, loans = 0;
+  for (const l of state.loans) {
+    const v = mine(l, pendingAt(l, dateISO));
+    if (isMortgage(l)) mortgage += v; else loans += v;
+  }
+  return { mortgage, loans, total: mortgage + loans };
+}
+
+const isNeed = (c) => (c && c.need != null ? c.need : defaultNeed(c ? c.name : ''));
+
+// Medias mensuales de los últimos 3 meses completos con datos (si no hay, el mes actual).
+function recentAverages() {
+  const cur = todayISO().slice(0, 7);
+  let months = [1, 2, 3].map((i) => shiftMonth(cur, -i));
+  let withData = months.filter((ym) => state.transactions.some((t) => t.date.startsWith(ym)));
+  if (!withData.length) withData = state.transactions.some((t) => t.date.startsWith(cur)) ? [cur] : [];
+  const n = Math.max(1, withData.length);
+  let income = 0, needs = 0, wants = 0;
+  const byCat = new Map();
+  for (const t of state.transactions) {
+    if (!withData.includes(t.date.slice(0, 7))) continue;
+    const kind = txKind(t);
+    if (kind === 'traspaso') continue;
+    if (kind === 'ingreso') { income += t.amount; continue; }
+    const c = catById(t.categoryId);
+    if (isNeed(c)) needs += -t.amount; else wants += -t.amount;
+    const key = t.categoryId || '';
+    byCat.set(key, (byCat.get(key) || 0) + -t.amount);
+  }
+  const cats = [...byCat.entries()].map(([id, cents]) => ({ id, cat: catById(id), name: id ? catById(id)?.name || 'Categoría borrada' : 'Sin categoría', avg: Math.round(cents / n) }));
+  return { months: withData, income: Math.round(income / n), needs: Math.round(needs / n), wants: Math.round(wants / n), cats };
+}
+
 // ---------------------------------------------------------------- DOM
 
 function h(tag, attrs = {}, ...children) {
@@ -213,7 +269,7 @@ function render() {
     const f = state.flash;
     main.append(h('div', { class: `flash ${f.kind}`, role: 'status', onclick: () => { state.flash = null; render(); } }, f.text));
   }
-  const views = { resumen: viewResumen, movimientos: viewMovimientos, deudas: viewDeudas, ajustes: viewAjustes };
+  const views = { resumen: viewResumen, movimientos: viewMovimientos, deudas: viewDeudas, plan: viewPlan, ajustes: viewAjustes };
   main.append(...[].concat(views[state.tab]()));
   for (const b of document.querySelectorAll('nav button')) b.classList.toggle('active', b.dataset.tab === state.tab);
   window.scrollTo(0, scroll);
@@ -248,16 +304,57 @@ function viewResumen() {
       h('button', { class: 'link', onclick: () => go('ajustes') }, 'Hacer copia')));
   }
 
+  const split = debtSplit(today);
+  out.push(h('div', { class: 'tiles' },
+    h('div', { class: 'tile' }, h('small', {}, 'Saldo en cuentas'), money(cash, 'big')),
+    h('div', { class: 'tile' }, h('small', {}, 'Patrimonio neto'), money(cash - debt, 'big'), h('small', { class: 'muted' }, 'Saldo menos deudas'))));
+
+  if (state.loans.length) {
+    out.push(card(
+      h('div', { class: 'row' }, h('h2', {}, 'Deuda total (tu parte)'), money(-split.total, 'big')),
+      stackedBar([
+        { label: 'Hipoteca', value: split.mortgage, color: '--s1' },
+        { label: 'Préstamos y otras deudas', value: split.loans, color: '--s2' },
+      ], { fmt: formatEUR }),
+      h('div', { class: 'split' },
+        h('div', {}, h('small', {}, h('span', { class: 'sw', style: 'background:var(--s1)' }), 'Hipoteca'), h('strong', {}, formatEUR(split.mortgage))),
+        h('div', {}, h('small', {}, h('span', { class: 'sw', style: 'background:var(--s2)' }), 'Préstamos y otras'), h('strong', {}, formatEUR(split.loans)))),
+      h('p', { class: 'muted' }, 'Estimada con el cuadro de amortización de cada préstamo. ', h('button', { class: 'link', onclick: () => go('deudas') }, 'Ver deudas'))));
+  }
+
+  // Último mes con movimientos (normalmente el actual; si aún no has importado este mes, el anterior).
+  const lastTx = state.transactions.reduce((m, t) => (t.date > m ? t.date : m), '');
+  const cur = lastTx ? lastTx.slice(0, 7) : todayISO().slice(0, 7);
+  const thisMonth = monthStats({ from: cur, to: cur, months: 1 });
+  const rate = thisMonth.income > 0 ? (thisMonth.income - thisMonth.expense) / thisMonth.income : 0;
   out.push(card(
-    h('div', { class: 'kpis' },
-      h('div', {}, h('small', {}, 'Saldo en cuentas'), money(cash, 'big')),
-      h('div', {}, h('small', {}, 'Deuda pendiente*'), money(-debt, 'big')),
-      h('div', {}, h('small', {}, 'Patrimonio neto'), money(cash - debt, 'big'))),
-    state.loans.length ? h('p', { class: 'muted' }, '* Tu parte, estimada con el cuadro de amortización de cada préstamo.') : null,
-    state.accounts.length ? h('ul', { class: 'plain' }, state.accounts.map((a) =>
-      h('li', { class: 'row' }, h('span', {}, a.name), money(accountBalance(a))))) :
-      h('p', {}, 'Empieza creando una cuenta en ', h('button', { class: 'link', onclick: () => go('ajustes') }, 'Ajustes'), '.'),
-  ));
+    h('h2', {}, `Último mes: ${MONTHS[Number(cur.slice(5)) - 1]} ${cur.slice(0, 4)}${lastTx && lastTx.slice(0, 7) === todayISO().slice(0, 7) ? ' (en curso)' : ''}`),
+    h('div', { class: 'month' },
+      h('div', { class: 'ringwrap' }, ring(Math.max(0, rate), { color: rate >= 0 ? '--s3' : '--s2' }),
+        h('div', { class: 'ringlabel' }, h('strong', {}, thisMonth.income > 0 ? `${Math.round(rate * 100)} %` : '—'), h('small', {}, 'ahorro'))),
+      h('div', { class: 'kpis' },
+        h('div', {}, h('small', {}, 'Ingresos'), money(thisMonth.income)),
+        h('div', {}, h('small', {}, 'Gastos'), money(-thisMonth.expense)),
+        h('div', {}, h('small', {}, 'Ahorro'), money(thisMonth.income - thisMonth.expense)))),
+    state.accounts.length ? null : h('p', {}, 'Empieza creando una cuenta en ', h('button', { class: 'link', onclick: () => go('ajustes') }, 'Ajustes'), '.')));
+
+  const series = monthlySeries(state.month, 12);
+  const firstWithData = series.findIndex((x) => x.count > 0);
+  const shown = firstWithData < 0 ? series.slice(-6) : series.slice(Math.min(firstWithData, series.length - 6));
+  out.push(card(
+    h('h2', {}, 'Ingresos y gastos por mes'),
+    legend([{ label: 'Ingresos', color: '--s1' }, { label: 'Gastos', color: '--s2' }]),
+    groupedColumns(shown.map((x) => ({ label: x.label, values: [x.income / 100, x.expense / 100] })),
+      [{ label: 'Ingresos', color: '--s1' }, { label: 'Gastos', color: '--s2' }], { fmt: (v) => formatEUR(Math.round(v * 100)) }),
+    h('details', {}, h('summary', {}, 'Ver tabla'),
+      h('div', { class: 'tablewrap' }, h('table', { class: 'loanpay' },
+        h('thead', {}, h('tr', {}, ['Mes', 'Ingresos', 'Gastos', 'Ahorro'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, shown.map((x) => h('tr', {}, h('td', { class: 'left' }, x.label), h('td', {}, formatEUR(x.income)), h('td', {}, formatEUR(x.expense)), h('td', {}, formatEUR(x.income - x.expense))))))))));
+
+  if (state.accounts.length > 1) {
+    out.push(card(h('h2', {}, 'Cuentas'), h('ul', { class: 'plain' }, state.accounts.map((a) =>
+      h('li', { class: 'row' }, h('span', {}, a.name), money(accountBalance(a)))))));
+  }
 
   const PERIODS = { mes: 'Mes', '3m': 'Últimos 3 meses', '12m': 'Últimos 12 meses', anio: 'Año completo' };
   const max = Math.max(1, ...stats.cats.map((c) => c.cents));
@@ -276,7 +373,7 @@ function viewResumen() {
     stats.cats.length ? h('ul', { class: 'bars' }, stats.cats.map((c) =>
       h('li', { onclick: () => { state.filter = { accountId: '', categoryId: c.id || 'none', text: '' }; go('movimientos'); } },
         h('div', { class: 'row' }, h('span', {}, c.name),
-          h('span', {}, formatEUR(c.cents), multi ? h('small', { class: 'muted' }, ` · ${formatEUR(avg(c.cents))}/mes`) : null)),
+          h('span', {}, formatEUR(c.cents), h('small', { class: 'muted' }, ` · ${stats.expense ? Math.round((c.cents / stats.expense) * 100) : 0} %`), multi ? h('small', { class: 'muted' }, ` · ${formatEUR(avg(c.cents))}/mes`) : null)),
         h('div', { class: 'bar' }, h('div', { style: `width:${Math.max(0, (c.cents / max) * 100).toFixed(1)}%` })))))
       : h('p', { class: 'muted' }, 'Sin movimientos en este periodo.'),
   ));
@@ -459,7 +556,25 @@ function viewDeudas() {
   }
   const out = [];
   const total = state.loans.reduce((s, l) => s + mine(l, summary(l, today).pending), 0);
+  const split = debtSplit(today);
+  const proj = [];
+  if (state.loans.length) {
+    for (let y = 0; y <= 40; y++) {
+      const d = `${Number(today.slice(0, 4)) + y}${today.slice(4)}`;
+      const v = state.loans.reduce((a, l) => a + mine(l, pendingAt(l, d)), 0);
+      proj.push({ label: d.slice(0, 4), value: v / 100 });
+      if (v === 0) break;
+    }
+  }
   out.push(card(h('div', { class: 'row' }, h('h2', {}, 'Tu deuda pendiente'), money(-total, 'big')),
+    state.loans.length ? [
+      h('div', { class: 'split' },
+        h('div', {}, h('small', {}, h('span', { class: 'sw', style: 'background:var(--s1)' }), 'Hipoteca'), h('strong', {}, formatEUR(split.mortgage))),
+        h('div', {}, h('small', {}, h('span', { class: 'sw', style: 'background:var(--s2)' }), 'Préstamos y otras'), h('strong', {}, formatEUR(split.loans)))),
+      h('h2', {}, 'Cómo bajará si pagas solo las cuotas'),
+      lineChart(proj, { fmt: (v) => formatEUR(Math.round(v * 100)) }),
+      h('p', { class: 'muted' }, `Sin amortizar de más, terminas de pagar en ${proj.length ? proj[proj.length - 1].label : '-'}. En la pestaña Plan puedes ver cómo adelantarlo.`),
+    ] : null,
     h('p', { class: 'muted' }, 'Estimación a partir de las condiciones de cada préstamo. Compárala de vez en cuando con lo que te diga cada entidad.')));
   for (const l of state.loans) {
     const s = summary(l, today);
@@ -578,6 +693,103 @@ function loanDetail(l, today) {
   return out;
 }
 
+// ---------------------------------------------------------------- Plan
+
+function statusLine(ok, text) {
+  return h('p', { class: `status ${ok ? 'good' : 'bad'}` }, h('span', { 'aria-hidden': 'true' }, ok ? '✓ ' : '! '), text);
+}
+
+function viewPlan() {
+  const today = todayISO();
+  const out = [];
+  const r = recentAverages();
+  const cash = state.accounts.reduce((s, a) => s + accountBalance(a), 0);
+  if (!r.months.length) {
+    out.push(card(h('h2', {}, 'Plan'), h('p', {}, 'Importa al menos un mes de movimientos para calcular tu situación.')));
+  } else {
+    const inc = r.income, exp = r.needs + r.wants, save = inc - exp;
+    const pct = (x) => (inc > 0 ? Math.round((x / inc) * 100) : 0);
+    const cuotas = state.loans.reduce((a, l) => { const n = summary(l, today).next; return a + (n ? mine(l, n.payment) : 0); }, 0);
+    const label = r.months.map(monthLabel).join(', ');
+
+    out.push(card(
+      h('h2', {}, 'Tu equilibrio mensual'),
+      h('p', { class: 'muted' }, `Media de ${label}.`),
+      h('div', { class: 'kpis' },
+        h('div', {}, h('small', {}, 'Ingresos'), money(inc)),
+        h('div', {}, h('small', {}, 'Gastos'), money(-exp)),
+        h('div', {}, h('small', {}, 'Te sobra'), money(save))),
+      inc > 0 ? stackedBar([
+        { label: 'Necesarios', value: r.needs, color: '--s1' },
+        { label: 'Prescindibles', value: r.wants, color: '--s2' },
+        { label: 'Ahorro', value: Math.max(0, save), color: '--s3' },
+      ], { fmt: formatEUR }) : null,
+      legend([{ label: `Necesarios ${pct(r.needs)} %`, color: '--s1' }, { label: `Prescindibles ${pct(r.wants)} %`, color: '--s2' }, { label: `Ahorro ${pct(Math.max(0, save))} %`, color: '--s3' }]),
+      h('p', { class: 'muted' }, 'Referencia orientativa (regla 50/30/20): hasta 50 % necesarios, hasta 30 % prescindibles y al menos 20 % para ahorro o amortizar deuda. Marca cada categoría como necesaria o prescindible en Ajustes → Categorías.'),
+      inc > 0 ? [
+        statusLine(save >= 0, save >= 0 ? `Ingresas más de lo que gastas: te quedan ${formatEUR(save)} al mes.` : `Gastas ${formatEUR(-save)} al mes más de lo que ingresas. Es lo primero a corregir.`),
+        statusLine(pct(r.needs) <= 50, `Necesarios: ${pct(r.needs)} % de tus ingresos${pct(r.needs) > 50 ? ' (más del 50 %: vivienda y préstamos pesan mucho)' : ''}.`),
+        statusLine(pct(r.wants) <= 30, `Prescindibles: ${pct(r.wants)} %${pct(r.wants) > 30 ? ' (por encima del 30 %: aquí está el margen más fácil)' : ''}.`),
+        statusLine(pct(save) >= 20, `Ahorro: ${pct(save)} %${pct(save) < 20 ? ' (objetivo: 20 %)' : ''}.`),
+        cuotas ? statusLine(pct(cuotas) <= 35, `Cuotas de deudas: ${formatEUR(cuotas)} al mes, el ${pct(cuotas)} % de tus ingresos${pct(cuotas) > 35 ? '. Por encima del 35 %, que es el límite que suelen usar los bancos' : ''}.`) : null,
+        statusLine(cash >= exp * 3, `Colchón: tu saldo cubre ${exp > 0 ? (cash / exp).toFixed(1).replace('.', ',') : '∞'} meses de gastos (lo prudente son 3 a 6).`),
+      ] : null));
+
+    const wants = r.cats.filter((c) => c.id && !isNeed(c.cat) && c.avg > 0).sort((a, b) => b.avg - a.avg).slice(0, 4);
+    const uncategorized = r.cats.find((c) => !c.id);
+    if (wants.length) {
+      const cut = wants.reduce((a, c) => a + Math.round(c.avg * 0.2), 0);
+      out.push(card(h('h2', {}, 'Dónde recortar'),
+        h('p', { class: 'muted' }, 'Tus mayores gastos prescindibles. Recortando un 20 % en cada uno:'),
+        h('ul', { class: 'plain' }, wants.map((c) => h('li', { class: 'row' }, h('span', {}, c.name),
+          h('span', {}, `${formatEUR(c.avg)}/mes → `, h('strong', {}, `ahorras ${formatEUR(Math.round(c.avg * 0.2))}`))))),
+        h('p', {}, `Total: ${formatEUR(cut)} al mes, ${formatEUR(cut * 12)} al año.`),
+        uncategorized && uncategorized.avg > 0 ? h('p', { class: 'muted' }, `Tienes ${formatEUR(uncategorized.avg)}/mes sin categoría: asígnales una en Movimientos para que el plan sea más preciso.`) : null));
+    }
+  }
+
+  // --- Plan de deuda
+  const debts = state.loans.map((l) => {
+    const s = summary(l, today);
+    if (!s.next || s.pending <= 0) return null;
+    return { id: l.id, name: l.name, kind: l.kind, balance: mine(l, s.pending), rate: s.next.rate, payment: mine(l, s.next.payment) };
+  }).filter(Boolean);
+  if (debts.length) {
+    const extra = Math.round(state.planExtra * 100);
+    const base = simulatePayoff(debts, 0, 'none');
+    const aval = simulatePayoff(debts, extra, 'avalanche');
+    const snow = simulatePayoff(debts, extra, 'snowball');
+    const yrs = (m) => {
+      if (m === Infinity) return 'nunca';
+      const y = Math.floor(m / 12), mo = m % 12;
+      return [y ? `${y} ${y === 1 ? 'año' : 'años'}` : '', mo ? `${mo} ${mo === 1 ? 'mes' : 'meses'}` : ''].filter(Boolean).join(' y ') || '0 meses';
+    };
+    const end = (m) => (m === Infinity ? '' : ` (${monthLabel(shiftMonth(today.slice(0, 7), m))})`);
+    const row = (name, sim) => h('tr', {}, h('td', { class: 'left' }, name), h('td', {}, yrs(sim.months)), h('td', {}, formatEUR(sim.totalInterest)),
+      h('td', {}, sim === base ? '—' : formatEUR(base.totalInterest - sim.totalInterest)));
+    const best = aval.totalInterest <= snow.totalInterest ? aval : snow;
+    out.push(card(
+      h('h2', {}, 'Plan para reducir la deuda'),
+      h('label', { class: 'field' }, h('span', {}, 'Dinero extra que puedes dedicar cada mes (€)'),
+        h('input', { inputmode: 'decimal', value: String(state.planExtra).replace('.', ','), onchange: (e) => { const v = parseAmount(e.target.value); state.planExtra = v && v > 0 ? v / 100 : 0; render(); } })),
+      h('div', { class: 'tablewrap' }, h('table', { class: 'loanpay wrap' },
+        h('thead', {}, h('tr', {}, ['Estrategia', 'Sin deudas en', 'Intereses', 'Ahorras'].map((x) => h('th', {}, x)))),
+        h('tbody', {}, row('Solo cuotas', base), row('Avalancha', aval), row('Bola de nieve', snow)))),
+      h('p', {}, h('strong', {}, 'Avalancha: '), 'el extra va al préstamo con el interés más alto. Es la que menos intereses paga. ',
+        h('strong', {}, 'Bola de nieve: '), 'el extra va a la deuda más pequeña. Cancelas préstamos antes, lo que motiva, pero suele costar algo más. En ambas, cuando terminas un préstamo, su cuota pasa a la siguiente deuda.'),
+      h('h2', {}, `Orden de pago (${best === aval ? 'avalancha' : 'bola de nieve'})`),
+      h('ol', { class: 'steps' }, best.payoff.map((p) => {
+        const d = debts.find((x) => x.id === p.id);
+        return h('li', {}, h('strong', {}, p.name), ` · ${d.rate.toLocaleString('es-ES', { maximumFractionDigits: 2 })} % · ${formatEUR(d.balance)} → liquidado en ${yrs(p.month ?? Infinity)}${end(p.month ?? Infinity)}`);
+      })),
+      lineChart(best.timeline.filter((_, i) => i % 12 === 0 || i === best.timeline.length - 1).map((v, i, arr) => ({ label: i === arr.length - 1 ? 'fin' : `${Number(today.slice(0, 4)) + i}`, value: v / 100 })), { fmt: (v) => formatEUR(Math.round(v * 100)), color: '--s3' }),
+      h('p', { class: 'muted' }, 'Antes de amortizar la hipoteca: revisa la comisión por amortización anticipada de tu escritura y si tienes bonificaciones ligadas. Si su interés es bajo, suele compensar más quitar primero los préstamos personales y tener un colchón de 3 a 6 meses de gastos. Simulación con el tipo actual de cada préstamo y las cuotas de hoy.')));
+  } else {
+    out.push(card(h('h2', {}, 'Plan para reducir la deuda'), h('p', { class: 'muted' }, 'Añade tus préstamos en la pestaña Deudas para ver el plan.')));
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- Ajustes
 
 function viewAjustes() {
@@ -588,7 +800,7 @@ function accountsCard() {
   return card(h('h2', {}, 'Cuentas'),
     h('ul', { class: 'plain' }, state.accounts.map((a) => {
       let confirmDel = false;
-      return h('li', { class: 'row' }, h('span', {}, a.name), money(accountBalance(a)),
+      return h('li', {}, h('div', { class: 'row' }, h('span', {}, a.name), money(accountBalance(a)),
         h('button', { class: 'icon', title: 'Borrar cuenta y sus movimientos', onclick: async (e) => {
           if (!confirmDel) { confirmDel = true; e.target.textContent = '¿Borrar todo?'; return; }
           const mine = state.transactions.filter((t) => t.accountId === a.id);
@@ -597,7 +809,7 @@ function accountsCard() {
           state.transactions = state.transactions.filter((t) => t.accountId !== a.id);
           state.accounts = state.accounts.filter((x) => x.id !== a.id);
           flash('Cuenta borrada.');
-        } }, '×'));
+        } }, '×')), reconcileForm(a));
     })),
     h('form', { class: 'grid2', onsubmit: async (e) => {
       e.preventDefault();
@@ -616,13 +828,39 @@ function accountsCard() {
     h('p', { class: 'muted' }, 'Si el extracto trae columna de saldo, el saldo se actualiza solo al importar.'));
 }
 
+// Cuadre con el banco: compara el saldo que calcula la app con el que dice el banco.
+function reconcileForm(a) {
+  const out = h('div', { class: 'rulebox' });
+  const calc = accountBalance(a);
+  const ref = a.balanceRef;
+  return h('details', {}, h('summary', { class: 'muted small' }, 'Cuadrar con el banco'),
+    h('p', { class: 'muted small' }, ref ? `Saldo de referencia: ${formatEUR(ref.cents)} a ${ref.date.split('-').reverse().join('/')}, más los movimientos posteriores.` : ''),
+    h('form', { class: 'inline', onsubmit: async (e) => {
+      e.preventDefault();
+      const bank = parseAmount(e.target.bank.value);
+      if (bank === null) return;
+      const diff = bank - calc;
+      out.replaceChildren(
+        diff === 0 ? h('p', {}, '✓ Cuadra al céntimo.') :
+          h('p', {}, `Diferencia: ${formatEUR(diff)}. `, diff > 0 ? 'El banco tiene más: puede faltar algún ingreso o sobrar algún gasto.' : 'El banco tiene menos: puede faltar algún gasto por importar.'),
+        diff === 0 ? null : h('button', { class: 'secondary', type: 'button', onclick: async () => {
+          a.balanceRef = { cents: bank, date: todayISO() };
+          await db.put('accounts', a);
+          flash('Saldo fijado al del banco a fecha de hoy.');
+        } }, 'Fijar el saldo del banco'));
+    } },
+    h('input', { name: 'bank', inputmode: 'decimal', placeholder: 'Saldo que te dice el banco hoy', required: true }),
+    h('button', { type: 'submit' }, 'Comprobar')),
+    out);
+}
+
 function importCard() {
   const draft = state.importDraft;
   if (!state.accounts.length) return card(h('h2', {}, 'Importar extracto'), h('p', { class: 'muted' }, 'Crea antes una cuenta.'));
   if (!draft) {
     return card(h('h2', {}, 'Importar extracto'),
-      h('p', { class: 'muted' }, 'Descarga los movimientos desde la web o app del banco (Excel .xlsx o CSV) y elígelos aquí. El archivo se lee en el móvil; no se envía a ningún sitio.'),
-      h('input', { type: 'file', accept: '.csv,.xlsx,.txt,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', onchange: async (e) => {
+      h('p', { class: 'muted' }, 'Descarga los movimientos desde la web o app del banco (Excel .xls/.xlsx o CSV) y elígelos aquí. El archivo se lee en el móvil; no se envía a ningún sitio. Puedes importar periodos que se solapen: los repetidos se detectan.'),
+      h('input', { type: 'file', accept: '.csv,.xls,.xlsx,.txt,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', onchange: async (e) => {
         const file = e.target.files[0];
         if (!file) return;
         try {
@@ -654,7 +892,21 @@ function importCard() {
       field('Categoría del banco (opcional)', colSelect('category', true)),
       field('Subcategoría del banco (opcional)', colSelect('subcategory', true)),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: draft.invert, onchange: (e) => { draft.invert = e.target.checked; render(); } }), 'Los gastos vienen en positivo (invertir signo)')),
-    h('p', {}, `${parsed.items.length} movimientos válidos`, parsed.skipped ? `, ${parsed.skipped} filas ignoradas` : '', '. Primeros:'),
+    h('p', {}, `${parsed.items.length} movimientos válidos`, parsed.skipped ? `, ${parsed.skipped} filas ignoradas` : '', '.'),
+    h('ul', { class: 'plain small' },
+      h('li', { class: 'row' }, h('span', {}, 'Nuevos'), h('strong', {}, parsed.items.filter((t) => t.status === 'new').length)),
+      h('li', { class: 'row' }, h('span', {}, 'Ya importados (idénticos)'), h('strong', {}, parsed.items.filter((t) => t.status === 'dup').length)),
+      h('li', { class: 'row' }, h('span', {}, 'Posibles duplicados (revisa abajo)'), h('strong', {}, parsed.items.filter((t) => t.status === 'maybe').length))),
+    parsed.chain ? h('p', { class: parsed.chain.breaks ? 'flash warn' : 'muted' }, parsed.chain.breaks
+      ? `El saldo del extracto no cuadra en ${parsed.chain.breaks} punto(s), el primero hacia el ${parsed.chain.firstAt.split('-').reverse().join('/')}: puede faltar algún movimiento en el archivo.`
+      : '✓ El saldo del extracto cuadra con todos sus movimientos.') : null,
+    parsed.items.some((t) => t.status === 'maybe') ? h('div', {},
+      h('p', { class: 'muted' }, 'Mismo importe y concepto parecido a uno ya guardado (con hasta 3 días de diferencia). No se importan salvo que los marques:'),
+      h('ul', { class: 'plain small' }, parsed.items.filter((t) => t.status === 'maybe').map((t) =>
+        h('li', {}, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!draft.forced?.[t.hash], onchange: (e) => { (draft.forced ||= {})[t.hash] = e.target.checked; } }),
+          h('span', {}, `${t.date} · ${t.description} · ${formatEUR(t.amount)}`)),
+        h('small', { class: 'muted' }, `Parecido a: ${t.match.date} · ${t.match.description}`))))) : null,
+    h('p', { class: 'muted' }, 'Primeros movimientos del archivo:'),
     h('ul', { class: 'plain small' }, parsed.items.slice(0, 5).map((t) =>
       h('li', { class: 'row' }, h('span', {}, `${t.date} · ${t.description}`), money(t.amount)))),
     h('div', { class: 'row' },
@@ -681,7 +933,48 @@ function buildImport(draft) {
       bankTop: category >= 0 ? String(row[category] ?? '').trim() : '',
       bankSub: subcategory >= 0 ? String(row[subcategory] ?? '').trim() : '' });
   }
-  return { items, skipped };
+  classifyDuplicates(items, draft.accountId);
+  return { items, skipped, chain: checkBalanceChain(items) };
+}
+
+const DAY = 86400000;
+const tokens = (txt) => new Set(words(txt).split(' ').filter((w) => w.length > 2 && !/^\d+$/.test(w)));
+function similarity(a, b) {
+  const A = tokens(a), B = tokens(b);
+  if (!A.size || !B.size) return 0;
+  let inter = 0;
+  for (const w of A) if (B.has(w)) inter++;
+  return inter / Math.min(A.size, B.size);
+}
+
+// 'dup': idéntico a uno guardado. 'maybe': mismo importe, ±3 días y concepto parecido
+// (p. ej. el mismo movimiento exportado en CSV y en Excel, con fecha de operación o de valor).
+function classifyDuplicates(items, accountId) {
+  const existing = state.transactions.filter((t) => t.accountId === accountId);
+  const hashes = new Set(existing.map((t) => t.hash));
+  const claimed = new Set();
+  for (const it of items) {
+    if (hashes.has(it.hash)) { it.status = 'dup'; continue; }
+    const t0 = Date.parse(it.date);
+    const match = existing.find((t) => !claimed.has(t.id) && t.amount === it.amount
+      && Math.abs(Date.parse(t.date) - t0) <= 3 * DAY
+      && !items.some((o) => o.hash === t.hash) // ese guardado ya coincide exacto con otra fila del archivo
+      && (similarity(t.description, it.description) >= 0.5 || words(t.description) === words(it.description)));
+    if (match) { it.status = 'maybe'; it.match = match; claimed.add(match.id); } else it.status = 'new';
+  }
+}
+
+// Comprueba que saldo y movimientos del extracto encajan fila a fila.
+function checkBalanceChain(items) {
+  const rows = items.filter((t) => t.balance !== null);
+  if (rows.length < 2 || rows.length !== items.length) return null;
+  const desc = isDescending(items);
+  let breaks = 0, firstAt = null;
+  for (let i = 1; i < rows.length; i++) {
+    const [newer, older] = desc ? [rows[i - 1], rows[i]] : [rows[i], rows[i - 1]];
+    if (older.balance + newer.amount !== newer.balance) { breaks++; firstAt ||= newer.date; }
+  }
+  return { breaks, firstAt };
 }
 
 async function doImport(draft, parsed) {
@@ -690,6 +983,7 @@ async function doImport(draft, parsed) {
   const desc = isDescending(parsed.items);
   const list = [];
   for (const [i, t] of parsed.items.entries()) {
+    if (t.status === 'maybe' && !draft.forced?.[t.hash]) continue;
     const tx = {
       id: uid(), accountId: draft.accountId, date: t.date, description: t.description, amount: t.amount,
       hash: t.hash, manualCategory: false,
@@ -716,7 +1010,8 @@ async function doImport(draft, parsed) {
   }
   state.transactions = await db.getAll('transactions');
   state.importDraft = null;
-  flash(`Importados ${added} movimientos nuevos; ${list.length - added} ya estaban.`);
+  const skippedMaybe = parsed.items.filter((t) => t.status === 'maybe' && !draft.forced?.[t.hash]).length;
+  flash(`Importados ${added} movimientos nuevos; ${list.length - added} ya estaban${skippedMaybe ? `; ${skippedMaybe} posibles duplicados descartados` : ''}.`);
 }
 
 function isDescending(items) {
@@ -773,6 +1068,11 @@ function categoriesCard() {
   return card(h('details', {}, h('summary', {}, `Categorías (${state.categories.length})`),
     h('ul', { class: 'plain' }, [...state.categories].sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name, 'es')).map((c) =>
       h('li', { class: 'row' }, h('span', {}, `${c.name} `, h('small', { class: 'muted' }, kinds[c.kind].split(' ')[0])),
+        c.kind === 'gasto' ? h('button', { class: 'chip', title: 'Para el plan: gasto necesario o prescindible', onclick: async () => {
+          c.need = !isNeed(c);
+          await db.put('categories', c);
+          render();
+        } }, isNeed(c) ? 'Necesario' : 'Prescindible') : null,
         h('button', { class: 'icon', title: 'Borrar', onclick: async () => {
           await db.remove('categories', c.id);
           state.categories = state.categories.filter((x) => x.id !== c.id);

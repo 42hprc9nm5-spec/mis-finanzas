@@ -93,3 +93,34 @@ test('CSV con punto y coma, comillas y BOM retirado', () => {
   assert.equal(rows.length, 3);
   assert.deepEqual(rows[1], ['01/12/2026', 'Compra; con punto y coma', '-12,50']);
 });
+
+import { simulatePayoff, defaultNeed } from '../js/plan.js';
+
+test('plan de deuda: avalancha paga menos intereses y antes que solo cuotas', () => {
+  const debts = [
+    { id: 'h', name: 'Hipoteca', balance: 10000000, rate: 2.5, payment: 50000 },
+    { id: 'p', name: 'Coche', balance: 1200000, rate: 7.9, payment: 30000 },
+    { id: 't', name: 'Tarjeta', balance: 200000, rate: 20, payment: 10000 },
+  ];
+  const base = simulatePayoff(debts, 0, 'none');
+  const aval = simulatePayoff(debts, 20000, 'avalanche');
+  const snow = simulatePayoff(debts, 20000, 'snowball');
+  assert.ok(Number.isFinite(base.months));
+  assert.ok(aval.months < base.months);
+  assert.ok(aval.totalInterest < base.totalInterest);
+  assert.ok(aval.totalInterest <= snow.totalInterest);
+  assert.equal(aval.payoff[0].id, 't'); // la tarjeta (20 %) se liquida primero
+  assert.equal(aval.timeline.at(-1), 0);
+});
+
+test('plan de deuda: cuota que no cubre intereses no termina nunca', () => {
+  const r = simulatePayoff([{ id: 'x', name: 'x', balance: 1000000, rate: 12, payment: 5000 }], 0, 'none');
+  assert.equal(r.months, Infinity);
+});
+
+test('clasificación necesario/prescindible', () => {
+  assert.ok(defaultNeed('Supermercados y alimentación'));
+  assert.ok(defaultNeed('Hipoteca'));
+  assert.ok(!defaultNeed('Cafeterías y restaurantes'));
+  assert.ok(!defaultNeed('Ropa y complementos'));
+});
