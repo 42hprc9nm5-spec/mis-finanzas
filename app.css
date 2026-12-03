@@ -120,3 +120,8 @@ nav { grid-template-columns: repeat(5, 1fr); }
 table.wrap td, table.wrap th { white-space: normal; }
 .split small { display: flex; align-items: center; }
 html, body { overflow-x: hidden; }
+header { display: flex; align-items: center; justify-content: space-between; padding-right: 8px; }
+button.eye { background: none; color: var(--text); padding: 8px; min-height: 0; border-radius: 10px; }
+button.eye[aria-pressed="true"] { color: var(--accent); }
+select.mini { width: auto; min-height: 0; padding: 4px 6px; font-size: 14px; max-width: 110px; }
+.rulebox > * { margin-top: 6px; }

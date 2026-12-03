@@ -25,7 +25,11 @@ function niceMax(v) {
   return 10 * p;
 }
 
+let hidden = false;
+export function setPrivacy(v) { hidden = !!v; }
+
 const compact = (euros) => {
+  if (hidden) return '***';
   const a = Math.abs(euros);
   if (a >= 1e6) return `${(euros / 1e6).toLocaleString('es-ES', { maximumFractionDigits: 1 })} M`;
   if (a >= 10000) return `${Math.round(euros / 1000).toLocaleString('es-ES')} mil`;
