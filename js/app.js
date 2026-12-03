@@ -1038,6 +1038,7 @@ async function doImport(draft, parsed) {
     }
   }
   state.transactions = await db.getAll('transactions');
+  goToLatestMonth();
   state.importDraft = null;
   const skippedMaybe = parsed.items.filter((t) => t.status === 'maybe' && !draft.forced?.[t.hash]).length;
   flash(`Importados ${added} movimientos nuevos; ${list.length - added} ya estaban${skippedMaybe ? `; ${skippedMaybe} posibles duplicados descartados` : ''}.`);
@@ -1195,6 +1196,12 @@ function updateEye() {
   setPrivacy(state.hidden);
 }
 
+// Muestra el último mes con movimientos (si aún no hay movimientos del mes en curso).
+function goToLatestMonth() {
+  const last = state.transactions.reduce((m, t) => (t.date > m ? t.date : m), '');
+  if (last) state.month = last.slice(0, 7);
+}
+
 async function start() {
   for (const b of document.querySelectorAll('nav button')) b.addEventListener('click', () => go(b.dataset.tab));
   document.getElementById('eye').addEventListener('click', () => {
@@ -1207,6 +1214,7 @@ async function start() {
   try {
     await load();
     state.meta.persisted = await db.requestPersistence();
+    goToLatestMonth();
   } catch (err) {
     document.getElementById('main').textContent = `No se puede abrir el almacenamiento local: ${err.message}`;
     return;
