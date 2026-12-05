@@ -169,3 +169,26 @@ export function ring(value, { color = '--s1', size = 76 } = {}) {
     v <= 0 ? null : s('circle', { cx: 38, cy: 38, r, fill: 'none', stroke: `var(${color})`, 'stroke-width': 8, 'stroke-linecap': 'round',
       'stroke-dasharray': `${(c * v).toFixed(1)} ${c.toFixed(1)}`, transform: 'rotate(-90 38 38)' }));
 }
+
+// Donut de reparto (p. ej. gasto por familia). segments: [{ label, value, color }]; value en céntimos o euros
+// (solo importa la proporción). center/sub: texto en el centro. Toca un sector para ver su importe.
+export function donut(segments, { fmt = (v) => v, center = '', sub = '', size = 180 } = {}) {
+  ensureTip();
+  const parts = segments.filter((x) => x.value > 0);
+  const total = parts.reduce((a, x) => a + x.value, 0);
+  const R = 70, W = 18, C = 2 * Math.PI * R, GAP = parts.length > 1 ? 2 : 0;
+  const svg = s('svg', { viewBox: '0 0 180 180', width: size, height: size, class: 'viz donut', role: 'img' },
+    s('circle', { cx: 90, cy: 90, r: R, fill: 'none', class: 'track', 'stroke-width': W }));
+  let acc = 0;
+  for (const seg of parts) {
+    const len = (seg.value / total) * C;
+    const pct = Math.round((seg.value / total) * 100);
+    svg.append(s('circle', { cx: 90, cy: 90, r: R, fill: 'none', stroke: `var(${seg.color})`, 'stroke-width': W,
+      'stroke-dasharray': `${Math.max(0.5, len - GAP).toFixed(2)} ${C.toFixed(2)}`, 'stroke-dashoffset': (-acc).toFixed(2),
+      transform: 'rotate(-90 90 90)', 'data-tip': `${seg.label}: ${fmt(seg.value)} (${pct} %)` }));
+    acc += len;
+  }
+  svg.append(s('text', { x: 90, y: sub ? 92 : 96, 'text-anchor': 'middle', class: 'donut-center' }, hidden ? '***' : center));
+  if (sub) svg.append(s('text', { x: 90, y: 110, 'text-anchor': 'middle', class: 'axis' }, sub));
+  return svg;
+}

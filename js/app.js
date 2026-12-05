@@ -2,7 +2,8 @@ import * as db from './db.js';
 import { formatEUR, parseAmount, parseDate, todayISO, words, matchesPattern } from './money.js';
 import { readFile, detectHeader, guessMapping } from './parse.js';
 import { schedule, summary, pendingAt } from './loans.js';
-import { groupedColumns, stackedBar, lineChart, ring, legend, setPrivacy } from './charts.js';
+import { groupedColumns, stackedBar, lineChart, ring, donut, legend, setPrivacy } from './charts.js';
+import { DEFAULT_FAMILIES, guessFamilyKey, groupByFamily, ASSET_TYPES, pensionStats, assetValue, txDateRange, lastDayOfMonth } from './wealth.js';
 import { simulatePayoff, defaultNeed } from './plan.js';
 import { encryptJSON, decryptJSON } from './crypto.js';
 
@@ -10,14 +11,22 @@ import { encryptJSON, decryptJSON } from './crypto.js';
 
 const state = {
   tab: 'resumen',
-  accounts: [], transactions: [], categories: [], rules: [], loans: [], meta: {},
+  accounts: [], transactions: [], categories: [], rules: [], loans: [], families: [], assets: [], meta: {},
   month: todayISO().slice(0, 7),
   period: 'mes', // mes | 3m | 12m | anio
+  // Movimientos: categoryId puede ser '', 'none' (sin categoría), 'wants' (prescindibles), 'fam:<id>' o el id de una categoría.
   filter: { accountId: '', categoryId: '', text: '' },
+  txPeriod: 'mes', // mes | todos | rango
+  txFrom: '', txTo: '',
+  txLimit: 100,
+  openFamilies: new Set(), // familias desplegadas en el resumen
+  openDebtFamilies: new Set(), // familias de deuda desplegadas
   openLoanId: null,
+  openAssetId: null,
   planExtra: 100,
   debtFilter: 'todas', // todas | hipoteca | prestamos
   hidden: (() => { try { return localStorage.getItem('ocultarImportes') === '1'; } catch { return false; } })(),
+  theme: (() => { try { return localStorage.getItem('tema') || 'system'; } catch { return 'system'; } })(), // system | light | dark
   importDraft: null,
   flash: null,
 };
@@ -33,6 +42,7 @@ const DEFAULT_CATEGORIES = [
   ['Compras online', 'gasto'], ['Educación', 'gasto'], ['Préstamos e hipoteca', 'gasto'],
   ['Comisiones bancarias', 'gasto'], ['Impuestos', 'gasto'], ['Efectivo', 'gasto'], ['Otros gastos', 'gasto'],
   ['Nómina', 'ingreso'], ['Otros ingresos', 'ingreso'], ['Traspasos entre cuentas', 'traspaso'],
+  ['Plan de pensiones', 'traspaso'],
 ];
 
 const DEFAULT_RULES = {
@@ -47,12 +57,13 @@ const DEFAULT_RULES = {
   'Efectivo': ['cajero', 'retirada de efectivo', 'reintegro'],
   'Comisiones bancarias': ['comision'],
   'Traspasos entre cuentas': ['traspaso'],
+  'Plan de pensiones': ['plan de pensiones', 'plan pensiones', 'aportacion plan'],
   'Préstamos e hipoteca': ['prestamo', 'hipoteca', 'recibo prestamo'],
   'Seguros': ['mapfre', 'mutua madrilena', 'allianz', 'axa', 'sanitas', 'adeslas', 'linea directa'],
 };
 
 async function load() {
-  for (const s of ['accounts', 'transactions', 'categories', 'rules', 'loans']) state[s] = await db.getAll(s);
+  for (const s of ['accounts', 'transactions', 'categories', 'rules', 'loans', 'families', 'assets']) state[s] = await db.getAll(s);
   const meta = await db.getAll('meta');
   state.meta = Object.fromEntries(meta.map((m) => [m.id, m.value]));
   if (!state.meta.seeded) {
@@ -67,6 +78,37 @@ async function load() {
     await setMeta('seeded', true);
     state.categories = cats;
     state.rules = rules;
+  }
+  await migrate();
+}
+
+// Migraciones de datos. Se ejecutan al arrancar y también tras restaurar una copia antigua,
+// porque dependen de marcas en 'meta' que las copias antiguas no tienen. Nunca borran nada.
+async function migrate() {
+  if (!state.meta.familiesV1) {
+    // 1) Familias por defecto (solo si no hay ninguna) y asignación de cada categoría existente.
+    if (!state.families.length) {
+      state.families = DEFAULT_FAMILIES.map((f, i) => ({ id: uid(), key: f.key, name: f.name, icon: f.icon, order: i }));
+      await db.putMany('families', state.families);
+    }
+    const byKey = Object.fromEntries(state.families.filter((f) => f.key).map((f) => [f.key, f.id]));
+    const changed = [];
+    for (const c of state.categories) {
+      if (c.familyId) continue;
+      const fid = byKey[guessFamilyKey(c.name, c.kind)];
+      if (fid) { c.familyId = fid; changed.push(c); }
+    }
+    await db.putMany('categories', changed);
+    // 2) Categoría y reglas para las aportaciones al plan de pensiones (no cuentan como gasto).
+    if (!state.categories.some((c) => words(c.name) === 'plan de pensiones')) {
+      const c = { id: uid(), name: 'Plan de pensiones', kind: 'traspaso', familyId: byKey.traspasos || null };
+      await db.put('categories', c);
+      state.categories.push(c);
+      const rules = ['plan de pensiones', 'plan pensiones', 'aportacion plan'].map((pattern) => ({ id: uid(), pattern, categoryId: c.id, builtin: true }));
+      await db.putMany('rules', rules);
+      state.rules.push(...rules);
+    }
+    await setMeta('familiesV1', true);
   }
 }
 
@@ -110,7 +152,12 @@ async function bankCategory(top, sub, amount) {
   if (!name) return null;
   const existing = state.categories.find((c) => words(c.name) === words(name) || (c.aliases || []).some((a) => words(a) === words(name)));
   if (existing) return existing.id;
-  const c = { id: uid(), name, kind: inferKind(top, sub, amount), fromBank: true };
+  const kind = inferKind(top, sub, amount);
+  // Familia: primero por la subcategoría; si no encaja, por la categoría principal del banco.
+  let key = guessFamilyKey(name, kind);
+  if (key === 'otros' && top && sub) key = guessFamilyKey(top, kind);
+  const fam = state.families.find((f) => f.key === key);
+  const c = { id: uid(), name, kind, fromBank: true, familyId: fam ? fam.id : null };
   await db.put('categories', c);
   state.categories.push(c);
   return c.id;
@@ -185,6 +232,8 @@ function shiftMonth(month, n) {
   const [y, m] = month.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1 + n, 1)).toISOString().slice(0, 7);
 }
+const MONTHS_LONG = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const monthLong = (ym) => `${MONTHS_LONG[Number(ym.slice(5)) - 1]} ${ym.slice(0, 4)}`;
 const monthLabel = (ym) => `${MONTHS[Number(ym.slice(5)) - 1]}${ym.slice(2, 4) !== todayISO().slice(2, 4) ? ' ' + ym.slice(2, 4) : ''}`;
 
 // Ingresos y gastos de los n meses que terminan en `month`.
@@ -215,6 +264,47 @@ function debtSplit(dateISO, list = state.loans) {
 }
 
 const isNeed = (c) => (c && c.need != null ? c.need : defaultNeed(c ? c.name : ''));
+
+const famById = (id) => state.families.find((f) => f.id === id) || null;
+const sortedFamilies = () => [...state.families].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.name.localeCompare(b.name, 'es'));
+// Color estable por familia (según su posición en la lista de familias).
+const famColor = (id) => {
+  const i = sortedFamilies().findIndex((f) => f.id === id);
+  return `--c${i < 0 ? 8 : (i % 8) + 1}`;
+};
+
+// ¿Encaja el movimiento con el filtro de categoría de Movimientos?
+function matchesCategoryFilter(t, f) {
+  if (!f) return true;
+  if (f === 'none') return !t.categoryId;
+  if (f === 'wants') return txKind(t) === 'gasto' && !!t.categoryId && !isNeed(catById(t.categoryId));
+  if (f.startsWith('fam:')) {
+    const id = f.slice(4);
+    const c = catById(t.categoryId);
+    return id ? !!c && c.familyId === id : !c || !c.familyId || !famById(c.familyId);
+  }
+  return t.categoryId === f;
+}
+
+// Patrimonio a una fecha: cuentas + bienes + planes de pensiones − deudas (todo en tu parte).
+function netWorth(dateISO) {
+  const cash = state.accounts.reduce((s, a) => s + accountBalance(a), 0);
+  let props = 0, pensions = 0;
+  for (const a of state.assets) {
+    if (a.type === 'pension') pensions += assetValue(a, dateISO); else props += assetValue(a, dateISO);
+  }
+  const debt = debtSplit(dateISO).total;
+  return { cash, props, pensions, debt, net: cash + props + pensions - debt };
+}
+
+// Abre Movimientos con un filtro de categoría y el mismo periodo que se está viendo en el resumen.
+function showMovements(categoryId, range) {
+  state.filter = { accountId: '', categoryId, text: '' };
+  if (range.from === range.to) { state.txPeriod = 'mes'; state.month = range.from; }
+  else { state.txPeriod = 'rango'; state.txFrom = `${range.from}-01`; state.txTo = lastDayOfMonth(range.to); }
+  state.txLimit = 100;
+  go('movimientos');
+}
 
 // Medias mensuales de los últimos 3 meses completos con datos (si no hay, el mes actual).
 function recentAverages() {
@@ -261,6 +351,17 @@ function h(tag, attrs = {}, ...children) {
 const money = (cents, cls = '') => h('span', { class: `money ${cents < 0 ? 'neg' : 'pos'} ${cls}` }, eur(cents));
 const card = (...children) => h('section', { class: 'card' }, ...children);
 const field = (label, input) => h('label', { class: 'field' }, h('span', {}, label), input);
+// Igual que field pero sin <label>: para controles con varios botones dentro.
+const fieldBox = (label, el) => h('div', { class: 'field' }, h('span', {}, label), el);
+
+// Selector de mes con flechas para ir al anterior/siguiente.
+function monthStepper() {
+  const set = (ym) => { state.month = ym || todayISO().slice(0, 7); state.txLimit = 100; render(); };
+  return h('div', { class: 'stepper' },
+    h('button', { class: 'step', type: 'button', 'aria-label': 'Mes anterior', onclick: () => set(shiftMonth(state.month, -1)) }, '‹'),
+    h('input', { type: 'month', value: state.month, 'aria-label': 'Mes', onchange: (e) => set(e.target.value) }),
+    h('button', { class: 'step', type: 'button', 'aria-label': 'Mes siguiente', onclick: () => set(shiftMonth(state.month, 1)) }, '›'));
+}
 
 function formData(form) {
   return Object.fromEntries(new FormData(form).entries());
@@ -279,14 +380,16 @@ function render() {
     const f = state.flash;
     main.append(h('div', { class: `flash ${f.kind}`, role: 'status', onclick: () => { state.flash = null; render(); } }, f.text));
   }
-  const views = { resumen: viewResumen, movimientos: viewMovimientos, deudas: viewDeudas, plan: viewPlan, ajustes: viewAjustes };
-  main.append(...[].concat(views[state.tab]()));
+  const views = { resumen: viewResumen, movimientos: viewMovimientos, patrimonio: viewPatrimonio, deudas: viewDeudas, plan: viewPlan, ajustes: viewAjustes };
+  main.append(...[views[state.tab]()].flat(Infinity).filter((x) => x != null && x !== false));
   for (const b of document.querySelectorAll('nav button')) b.classList.toggle('active', b.dataset.tab === state.tab);
   window.scrollTo(0, scroll);
 }
 
 function go(tab) {
   state.tab = tab;
+  state.openLoanId = null;
+  state.openAssetId = null;
   state.flash = null;
   render();
   window.scrollTo(0, 0);
@@ -296,8 +399,6 @@ function go(tab) {
 
 function viewResumen() {
   const today = todayISO();
-  const cash = state.accounts.reduce((s, a) => s + accountBalance(a), 0);
-  const debt = state.loans.reduce((s, l) => s + mine(l, summary(l, today).pending), 0);
   const range = periodRange(state.month, state.period);
   const stats = monthStats(range);
   const divisor = Math.max(1, stats.monthsWithData);
@@ -315,9 +416,16 @@ function viewResumen() {
   }
 
   const split = debtSplit(today);
-  out.push(h('div', { class: 'tiles' },
-    h('div', { class: 'tile' }, h('small', {}, 'Saldo en cuentas'), money(cash, 'big')),
-    h('div', { class: 'tile' }, h('small', {}, 'Patrimonio neto'), money(cash - debt, 'big'), h('small', { class: 'muted' }, 'Saldo menos deudas'))));
+  const nw = netWorth(today);
+  const heroItem = (icon, label, cents) => h('div', {}, h('small', {}, `${icon} ${label}`), h('strong', { class: 'money' }, eur(cents)));
+  out.push(h('section', { class: 'hero', role: 'button', tabindex: '0', onclick: () => go('patrimonio') },
+    h('div', { class: 'row' }, h('small', {}, 'Patrimonio neto'), h('small', {}, 'Ver detalle ›')),
+    h('div', { class: 'hero-amount money' }, eur(nw.net)),
+    h('div', { class: 'hero-grid' },
+      heroItem('💳', 'Cuentas', nw.cash),
+      heroItem('🏠', 'Bienes', nw.props),
+      heroItem('🧓', 'Pensiones', nw.pensions),
+      heroItem('📉', 'Deudas', -nw.debt))));
 
   if (state.loans.length) {
     out.push(card(
@@ -367,26 +475,65 @@ function viewResumen() {
   }
 
   const PERIODS = { mes: 'Mes', '3m': 'Últimos 3 meses', '12m': 'Últimos 12 meses', anio: 'Año completo' };
-  const max = Math.max(1, ...stats.cats.map((c) => c.cents));
-  const label = range.from === range.to ? range.from : `${range.from} a ${range.to}`;
+  const label = range.from === range.to ? monthLong(range.from) : `${monthLong(range.from)} a ${monthLong(range.to)}`;
+  const pctOf = (c) => `${stats.expense ? Math.round((c / stats.expense) * 100) : 0} %`;
+  const catLi = (c, color) => h('li', { onclick: () => showMovements(c.id || 'none', range) },
+    h('div', { class: 'row' }, h('span', {}, c.name),
+      h('span', {}, eur(c.cents), h('small', { class: 'muted' }, ` · ${pctOf(c.cents)}`), multi ? h('small', { class: 'muted' }, ` · ${eur(avg(c.cents))}/mes`) : null)),
+    h('div', { class: 'bar' }, h('div', { style: `width:${Math.max(0, (c.cents / Math.max(1, stats.expense)) * 100).toFixed(1)}%;background:var(${color})` })));
+  const groups = groupByFamily(stats.cats, state.categories, state.families);
   out.push(card(
-    h('div', { class: 'grid2' },
+    h('div', { class: 'stack' },
       field('Periodo', h('select', { onchange: (e) => { state.period = e.target.value; render(); } },
         Object.entries(PERIODS).map(([k, v]) => h('option', { value: k, selected: state.period === k }, v)))),
-      field(state.period === 'anio' ? 'Año (elige cualquier mes)' : 'Hasta el mes', h('input', { type: 'month', value: state.month, onchange: (e) => { state.month = e.target.value || todayISO().slice(0, 7); render(); } }))),
+      fieldBox(state.period === 'anio' ? 'Año (elige cualquier mes)' : 'Hasta el mes', monthStepper())),
     h('p', { class: 'muted' }, label, multi ? ` · total y media al mes (sobre ${divisor} ${divisor === 1 ? 'mes' : 'meses'} con movimientos)` : ''),
     h('div', { class: 'kpis' },
       h('div', {}, h('small', {}, 'Ingresos'), money(stats.income), multi ? h('small', {}, `${eur(avg(stats.income))}/mes`) : null),
       h('div', {}, h('small', {}, 'Gastos'), money(-stats.expense), multi ? h('small', {}, `${eur(avg(stats.expense))}/mes`) : null),
-      h('div', {}, h('small', {}, 'Ahorro'), money(stats.income - stats.expense), multi ? h('small', {}, `${eur(avg(stats.income - stats.expense))}/mes`) : null)),
-    h('h2', {}, 'Gastos por categoría'),
-    stats.cats.length ? h('ul', { class: 'bars' }, stats.cats.map((c) =>
-      h('li', { onclick: () => { state.filter = { accountId: '', categoryId: c.id || 'none', text: '' }; go('movimientos'); } },
-        h('div', { class: 'row' }, h('span', {}, c.name),
-          h('span', {}, eur(c.cents), h('small', { class: 'muted' }, ` · ${stats.expense ? Math.round((c.cents / stats.expense) * 100) : 0} %`), multi ? h('small', { class: 'muted' }, ` · ${eur(avg(c.cents))}/mes`) : null)),
-        h('div', { class: 'bar' }, h('div', { style: `width:${Math.max(0, (c.cents / max) * 100).toFixed(1)}%` })))))
-      : h('p', { class: 'muted' }, 'Sin movimientos en este periodo.'),
-  ));
+      h('div', {}, h('small', {}, 'Ahorro'), money(stats.income - stats.expense), multi ? h('small', {}, `${eur(avg(stats.income - stats.expense))}/mes`) : null))));
+
+  out.push(card(
+    h('h2', {}, 'Gastos por familia'),
+    groups.length ? [
+      h('div', { class: 'donutwrap' }, donut(groups.map((g) => ({ label: `${g.icon} ${g.name}`, value: g.cents, color: famColor(g.id) })),
+        { fmt: eur, center: eur(stats.expense), sub: multi ? 'en el periodo' : 'este mes' })),
+      h('p', { class: 'muted small' }, 'Toca una familia para ver sus categorías, y una categoría para ver sus movimientos.'),
+      h('ul', { class: 'fams' }, groups.map((g) => {
+        const open = state.openFamilies.has(g.id);
+        const color = famColor(g.id);
+        return h('li', { class: `fam${open ? ' open' : ''}` },
+          h('button', { class: 'fam-head', type: 'button', 'aria-expanded': String(open), onclick: () => {
+            if (open) state.openFamilies.delete(g.id); else state.openFamilies.add(g.id);
+            render();
+          } },
+          h('span', { class: 'fam-icon', style: `--fc:var(${color})` }, g.icon || '•'),
+          h('span', { class: 'fam-name' }, g.name, h('small', {}, `${g.cats.length} ${g.cats.length === 1 ? 'categoría' : 'categorías'}`)),
+          h('span', { class: 'fam-amt' }, h('span', { class: 'money' }, eur(g.cents)), h('small', {}, multi ? `${pctOf(g.cents)} · ${eur(avg(g.cents))}/mes` : pctOf(g.cents))),
+          h('span', { class: 'chev', 'aria-hidden': 'true' }, '›')),
+          h('div', { class: 'bar' }, h('div', { style: `width:${Math.max(0, (g.cents / Math.max(1, stats.expense)) * 100).toFixed(1)}%;background:var(${color})` })),
+          open ? h('div', { class: 'fam-body' },
+            h('ul', { class: 'bars' }, g.cats.map((c) => catLi(c, color))),
+            h('button', { class: 'link', type: 'button', onclick: () => showMovements(`fam:${g.id}`, range) }, `Ver movimientos de ${g.name} ›`)) : null);
+      }))]
+      : h('p', { class: 'muted' }, 'Sin gastos en este periodo.')));
+
+  // Detalle de gastos prescindibles del periodo.
+  const wants = stats.cats.filter((c) => c.id && catById(c.id) && !isNeed(catById(c.id)) && c.cents > 0);
+  const wantsTotal = wants.reduce((a, c) => a + c.cents, 0);
+  out.push(card(
+    h('div', { class: 'row' }, h('h2', {}, '✂️ Gastos prescindibles'), money(-wantsTotal, 'big')),
+    stats.expense ? h('div', { class: 'meter' },
+      h('div', { style: `width:${Math.min(100, (wantsTotal / stats.expense) * 100).toFixed(1)}%` })) : null,
+    h('p', { class: 'muted' }, stats.expense
+      ? `${pctOf(wantsTotal)} de tus gastos${stats.income > 0 ? ` y ${Math.round((wantsTotal / stats.income) * 100)} % de tus ingresos` : ''}${multi ? ` · ${eur(avg(wantsTotal))}/mes` : ''}.`
+      : 'Sin gastos en este periodo.'),
+    wants.length ? [
+      h('ul', { class: 'bars' }, wants.map((c) => catLi(c, '--s2'))),
+      h('p', {}, `Recortando un 20 % ahorrarías ${eur(Math.round(avg(wantsTotal) * 0.2))} al mes (${eur(Math.round(avg(wantsTotal) * 0.2) * 12)} al año).`),
+      h('button', { class: 'secondary', type: 'button', onclick: () => showMovements('wants', range) }, 'Ver todos los movimientos prescindibles'),
+    ] : null,
+    h('p', { class: 'muted small' }, 'Qué cuenta como prescindible se decide por categoría en ', h('button', { class: 'link', onclick: () => go('ajustes') }, 'Ajustes → Categorías'), '.')));
 
   const lp = loanPayments(range);
   if (lp.length) {
@@ -418,34 +565,67 @@ function categorySelect(value, onchange, { includeEmpty = 'Sin categoría', name
         .map((c) => h('option', { value: c.id, selected: c.id === value }, c.name)))));
 }
 
+// Selector del filtro de categoría de Movimientos: todas, grupos especiales, familias y categorías.
+function categoryFilterSelect(value, onchange) {
+  const s = categorySelect(value, onchange, { includeEmpty: 'Todas las categorías' });
+  const special = h('optgroup', { label: 'Grupos' },
+    h('option', { value: 'none', selected: value === 'none' }, 'Sin categoría'),
+    h('option', { value: 'wants', selected: value === 'wants' }, '✂️ Gastos prescindibles'));
+  const fams = h('optgroup', { label: 'Familias' },
+    sortedFamilies().map((f) => h('option', { value: `fam:${f.id}`, selected: value === `fam:${f.id}` }, `${f.icon || ''} ${f.name}`.trim())),
+    h('option', { value: 'fam:', selected: value === 'fam:' }, 'Sin familia'));
+  s.insertBefore(fams, s.children[1]);
+  s.insertBefore(special, s.children[1]);
+  return s;
+}
+
 function viewMovimientos() {
   const f = state.filter;
   const text = words(f.text);
+  const range = txDateRange(state.txPeriod, state.month, state.txFrom, state.txTo);
   const list = state.transactions
-    .filter((t) => t.date.startsWith(state.month))
+    .filter((t) => !range || (t.date >= range.from && t.date <= range.to))
     .filter((t) => !f.accountId || t.accountId === f.accountId)
-    .filter((t) => !f.categoryId || (f.categoryId === 'none' ? !t.categoryId : t.categoryId === f.categoryId))
+    .filter((t) => matchesCategoryFilter(t, f.categoryId))
     .filter((t) => !text || words(t.description).includes(text))
     .sort((a, b) => b.date.localeCompare(a.date) || (b.seq || 0) - (a.seq || 0));
-  const total = list.reduce((s, t) => s + t.amount, 0);
+  let inc = 0, exp = 0;
+  for (const t of list) { if (t.amount >= 0) inc += t.amount; else exp += t.amount; }
+  const reset = () => { state.txLimit = 100; render(); };
+  const MODES = { mes: 'Mes', rango: 'Fechas', todos: 'Todos' };
 
   const filters = card(
+    h('div', { class: 'seg', role: 'tablist', 'aria-label': 'Periodo' }, Object.entries(MODES).map(([k, v]) =>
+      h('button', { type: 'button', role: 'tab', 'aria-selected': String(state.txPeriod === k), class: state.txPeriod === k ? 'on' : '', onclick: () => {
+        state.txPeriod = k;
+        if (k === 'rango' && !state.txFrom) { state.txFrom = `${state.month}-01`; state.txTo = lastDayOfMonth(state.month); }
+        reset();
+      } }, v))),
+    state.txPeriod === 'mes' ? fieldBox('Mes', monthStepper()) : null,
+    state.txPeriod === 'rango' ? h('div', { class: 'grid2' },
+      field('Desde', h('input', { type: 'date', value: state.txFrom, onchange: (e) => { state.txFrom = e.target.value; reset(); } })),
+      field('Hasta', h('input', { type: 'date', value: state.txTo, onchange: (e) => { state.txTo = e.target.value; reset(); } }))) : null,
     h('div', { class: 'grid2' },
-      field('Mes', h('input', { type: 'month', value: state.month, onchange: (e) => { state.month = e.target.value || todayISO().slice(0, 7); render(); } })),
-      field('Cuenta', h('select', { onchange: (e) => { f.accountId = e.target.value; render(); } },
-        h('option', { value: '' }, 'Todas'),
+      field('Cuenta', h('select', { onchange: (e) => { f.accountId = e.target.value; reset(); } },
+        h('option', { value: '' }, 'Todas las cuentas'),
         state.accounts.map((a) => h('option', { value: a.id, selected: a.id === f.accountId }, a.name)))),
-      field('Categoría', (() => {
-        const s = categorySelect(f.categoryId, (e) => { f.categoryId = e.target.value; render(); }, { includeEmpty: 'Todas' });
-        s.insertBefore(h('option', { value: 'none', selected: f.categoryId === 'none' }, 'Sin categoría'), s.children[1]);
-        return s;
-      })()),
-      field('Buscar', h('input', { type: 'search', value: f.text, placeholder: 'mercadona…', onchange: (e) => { f.text = e.target.value; render(); } }))),
-    h('div', { class: 'row' }, h('span', { class: 'muted' }, `${list.length} movimientos`), money(total)),
+      field('Categoría', categoryFilterSelect(f.categoryId, (e) => { f.categoryId = e.target.value; reset(); })),
+      field('Buscar', h('input', { type: 'search', value: f.text, placeholder: 'mercadona…', onchange: (e) => { f.text = e.target.value; reset(); } }))),
+    (f.accountId || f.categoryId || f.text) ? h('button', { class: 'link', type: 'button', onclick: () => { state.filter = { accountId: '', categoryId: '', text: '' }; reset(); } }, 'Quitar filtros') : null,
+    h('div', { class: 'kpis' },
+      h('div', {}, h('small', {}, `${list.length} movimientos`), money(inc + exp)),
+      h('div', {}, h('small', {}, 'Entradas'), money(inc)),
+      h('div', {}, h('small', {}, 'Salidas'), money(exp))),
   );
 
-  const items = h('ul', { class: 'txs' }, list.map(txItem));
-  return [filters, card(h('h2', {}, 'Añadir a mano'), manualTxForm()), list.length ? items : card(h('p', { class: 'muted' }, 'No hay movimientos con estos filtros.'))];
+  const shown = list.slice(0, state.txLimit);
+  const items = h('ul', { class: 'txs' }, shown.map(txItem));
+  const more = list.length > shown.length
+    ? h('button', { class: 'secondary wide', type: 'button', onclick: () => { state.txLimit += 200; render(); } }, `Mostrar más (quedan ${list.length - shown.length})`)
+    : null;
+  return [filters,
+    list.length ? [items, more] : card(h('p', { class: 'muted' }, 'No hay movimientos con estos filtros.')),
+    card(h('details', {}, h('summary', {}, '➕ Añadir movimiento a mano'), manualTxForm()))];
 }
 
 function txItem(t) {
@@ -603,15 +783,39 @@ function viewDeudas() {
     ] : null,
     h('p', { class: 'muted' }, 'Estimación a partir de las condiciones de cada préstamo. Compárala de vez en cuando con lo que te diga cada entidad.')));
   if (state.loans.length && !list.length) out.push(card(h('p', { class: 'muted' }, 'No tienes deudas de este tipo.')));
-  for (const l of list) {
-    const s = summary(l, today);
-    const pct = l.principal ? (1 - s.pending / l.principal) * 100 : 0;
-    out.push(h('section', { class: 'card clickable', onclick: () => { state.openLoanId = l.id; render(); window.scrollTo(0, 0); } },
-      h('div', { class: 'row' }, h('strong', {}, l.name), money(-mine(l, s.pending))),
-      h('div', { class: 'row muted' }, h('small', {}, `${LOAN_KINDS[l.kind] || ''}${l.lender ? ' · ' + l.lender : ''}${shareOf(l) < 1 ? ` · tu parte ${fmtPct(l.sharePct)} %` : ''}`),
-        h('small', {}, s.next ? `Próxima cuota ${eur(mine(l, s.next.payment))} el ${s.next.date.split('-').reverse().join('/')}` : 'Pagado')),
-      h('div', { class: 'bar' }, h('div', { style: `width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%` })),
-      h('small', { class: 'muted' }, `${s.paidCount} de ${s.totalCount} cuotas · termina ${s.endDate ? s.endDate.slice(0, 7) : '-'}`)));
+  // Familias de deuda: hipotecas por un lado, préstamos y demás deudas por otro.
+  const DEBT_FAMILIES = [
+    { id: 'hipoteca', name: 'Hipotecas', icon: '🏠', color: '--s1', test: isMortgage },
+    { id: 'prestamos', name: 'Préstamos y otras deudas', icon: '💳', color: '--s2', test: (l) => !isMortgage(l) },
+  ];
+  for (const fam of DEBT_FAMILIES) {
+    const loans = list.filter(fam.test);
+    if (!loans.length) continue;
+    const sums = loans.map((l) => ({ l, s: summary(l, today) }));
+    const pending = sums.reduce((a, x) => a + mine(x.l, x.s.pending), 0);
+    const principal = loans.reduce((a, l) => a + mine(l, l.principal), 0);
+    const monthly = sums.reduce((a, x) => a + (x.s.next ? mine(x.l, x.s.next.payment) : 0), 0);
+    const paidPct = principal ? (1 - pending / principal) * 100 : 0;
+    const open = state.openDebtFamilies.has(fam.id);
+    out.push(h('section', { class: `card fam debtfam${open ? ' open' : ''}` },
+      h('button', { class: 'fam-head', type: 'button', 'aria-expanded': String(open), onclick: () => {
+        if (open) state.openDebtFamilies.delete(fam.id); else state.openDebtFamilies.add(fam.id);
+        render();
+      } },
+      h('span', { class: 'fam-icon', style: `--fc:var(${fam.color})` }, fam.icon),
+      h('span', { class: 'fam-name' }, fam.name, h('small', {}, `${loans.length} ${loans.length === 1 ? 'deuda' : 'deudas'} · cuotas ${eur(monthly)}/mes`)),
+      h('span', { class: 'fam-amt' }, money(-pending), h('small', {}, `${Math.round(Math.min(100, Math.max(0, paidPct)))} % pagado`)),
+      h('span', { class: 'chev', 'aria-hidden': 'true' }, '›')),
+      h('div', { class: 'bar' }, h('div', { style: `width:${Math.min(100, Math.max(0, paidPct)).toFixed(1)}%;background:var(${fam.color})` })),
+      open ? h('div', { class: 'fam-body' }, sums.map(({ l, s }) => {
+        const pct = l.principal ? (1 - s.pending / l.principal) * 100 : 0;
+        return h('div', { class: 'loanitem', role: 'button', tabindex: '0', onclick: () => { state.openLoanId = l.id; render(); window.scrollTo(0, 0); } },
+          h('div', { class: 'row' }, h('strong', {}, l.name), money(-mine(l, s.pending))),
+          h('div', { class: 'row muted' }, h('small', {}, `${LOAN_KINDS[l.kind] || ''}${l.lender ? ' · ' + l.lender : ''}${shareOf(l) < 1 ? ` · tu parte ${fmtPct(l.sharePct)} %` : ''}`),
+            h('small', {}, s.next ? `Próxima ${eur(mine(l, s.next.payment))} el ${s.next.date.split('-').reverse().join('/')}` : 'Pagado')),
+          h('div', { class: 'bar' }, h('div', { style: `width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%;background:var(${fam.color})` })),
+          h('small', { class: 'muted' }, `${s.paidCount} de ${s.totalCount} cuotas · termina ${s.endDate ? s.endDate.slice(0, 7) : '-'} · ver detalle ›`));
+      })) : h('p', { class: 'muted small' }, 'Toca para ver el detalle de cada préstamo.')));
   }
   out.push(card(h('h2', {}, 'Añadir préstamo o deuda'),
     h('form', { class: 'grid2', onsubmit: async (e) => {
@@ -720,6 +924,252 @@ function loanDetail(l, today) {
   return out;
 }
 
+// ---------------------------------------------------------------- Patrimonio (bienes y planes de pensiones)
+
+const fmtCents = (c) => (c / 100).toFixed(2).replace('.', ',');
+
+function viewPatrimonio() {
+  const today = todayISO();
+  if (state.openAssetId) {
+    const a = state.assets.find((x) => x.id === state.openAssetId);
+    if (a) return a.type === 'pension' ? pensionDetail(a, today) : propertyDetail(a, today);
+    state.openAssetId = null;
+  }
+  const nw = netWorth(today);
+  const out = [];
+  const assetsTotal = nw.cash + nw.props + nw.pensions;
+  out.push(h('section', { class: 'hero' },
+    h('small', {}, 'Patrimonio neto'),
+    h('div', { class: 'hero-amount money' }, eur(nw.net)),
+    h('small', {}, 'Lo que tienes menos lo que debes (tu parte de cada bien y deuda).')));
+  out.push(card(
+    h('h2', {}, 'Lo que tienes'),
+    assetsTotal > 0 ? stackedBar([
+      { label: 'Cuentas', value: nw.cash, color: '--s1' },
+      { label: 'Bienes', value: nw.props, color: '--s3' },
+      { label: 'Pensiones', value: nw.pensions, color: '--c5' },
+    ], { fmt: eur }) : null,
+    h('ul', { class: 'plain' },
+      h('li', { class: 'row' }, h('span', {}, h('span', { class: 'sw', style: 'background:var(--s1)' }), '💳 Saldo en cuentas'), money(nw.cash)),
+      h('li', { class: 'row' }, h('span', {}, h('span', { class: 'sw', style: 'background:var(--s3)' }), '🏠 Propiedades y bienes'), money(nw.props)),
+      h('li', { class: 'row' }, h('span', {}, h('span', { class: 'sw', style: 'background:var(--c5)' }), '🧓 Planes de pensiones'), money(nw.pensions)),
+      h('li', { class: 'row' }, h('strong', {}, 'Total activos'), money(assetsTotal)),
+      h('li', { class: 'row clickable', onclick: () => go('deudas') }, h('span', {}, '📉 Deudas (tu parte) ›'), money(-nw.debt)),
+      h('li', { class: 'row total' }, h('strong', {}, 'Patrimonio neto'), money(nw.net, 'big')))));
+
+  // --- Propiedades
+  const props = state.assets.filter((a) => a.type !== 'pension');
+  out.push(card(
+    h('div', { class: 'row' }, h('h2', {}, '🏠 Propiedades y bienes'), h('strong', { class: 'money' }, eur(nw.props))),
+    props.length ? h('div', { class: 'assetlist' }, props.map((a) => {
+      const v = assetValue(a, today);
+      const loan = a.loanId ? state.loans.find((l) => l.id === a.loanId) : null;
+      const owed = loan ? mine(loan, pendingAt(loan, today)) : 0;
+      const last = [...(a.valuations || [])].sort((x, y) => y.date.localeCompare(x.date))[0];
+      return h('div', { class: 'loanitem', role: 'button', tabindex: '0', onclick: () => { state.openAssetId = a.id; render(); window.scrollTo(0, 0); } },
+        h('div', { class: 'row' }, h('strong', {}, `${ASSET_TYPES[a.type]?.icon || '💎'} ${a.name}`), money(v)),
+        h('small', { class: 'muted' }, [
+          ASSET_TYPES[a.type]?.label,
+          (a.sharePct ?? 100) < 100 ? `tu parte ${fmtPct(a.sharePct)} %` : null,
+          last ? `valorado el ${last.date.split('-').reverse().join('/')}` : null,
+          loan ? `libre de deuda: ${eur(v - owed)}` : null,
+        ].filter(Boolean).join(' · ')));
+    })) : h('p', { class: 'muted' }, 'Añade tu vivienda, coche u otros bienes con su valor aproximado de mercado. Cuentan en tu patrimonio.'),
+    h('details', {}, h('summary', {}, '➕ Añadir propiedad o bien'), assetForm())));
+
+  // --- Planes de pensiones
+  const plans = state.assets.filter((a) => a.type === 'pension');
+  const year = today.slice(0, 4);
+  out.push(card(
+    h('div', { class: 'row' }, h('h2', {}, '🧓 Planes de pensiones'), h('strong', { class: 'money' }, eur(nw.pensions))),
+    plans.length ? h('div', { class: 'assetlist' }, plans.map((p) => {
+      const st = pensionStats(p, today);
+      return h('div', { class: 'loanitem', role: 'button', tabindex: '0', onclick: () => { state.openAssetId = p.id; render(); window.scrollTo(0, 0); } },
+        h('div', { class: 'row' }, h('strong', {}, p.name), money(st.value)),
+        h('div', { class: 'row muted' }, h('small', {}, `Invertido ${eur(st.invested)}`),
+          h('small', {}, st.valuation ? `Rentabilidad ${eur(st.gain)}` : 'Sin valoración de la gestora')),
+        h('small', { class: 'muted' }, `En ${year}: ${eur(st.contributedYear)} aportados · ver detalle y añadir aportación ›`));
+    })) : h('p', { class: 'muted' }, 'Crea tu plan y ve añadiendo las aportaciones. Si de vez en cuando apuntas el valor que te dice la gestora, verás la rentabilidad.'),
+    h('details', {}, h('summary', {}, '➕ Añadir plan de pensiones'), pensionForm())));
+  return out;
+}
+
+const PROPERTY_TYPES = Object.entries(ASSET_TYPES).filter(([k]) => k !== 'pension');
+
+function assetFields(a = {}) {
+  const last = [...(a.valuations || [])].sort((x, y) => y.date.localeCompare(x.date))[0];
+  return [
+    field('Tipo', h('select', { name: 'type' }, PROPERTY_TYPES.map(([k, v]) => h('option', { value: k, selected: a.type === k }, `${v.icon} ${v.label}`)))),
+    field('Nombre', h('input', { name: 'name', required: true, value: a.name || '', placeholder: 'Piso, coche…' })),
+    a.id ? null : field('Valor actual (€)', h('input', { name: 'value', inputmode: 'decimal', required: true, value: last ? fmtCents(last.cents) : '', placeholder: '250.000' })),
+    a.id ? null : field('Valor a fecha de', h('input', { type: 'date', name: 'date', value: todayISO(), required: true })),
+    field('Tu parte (%)', h('input', { name: 'sharePct', inputmode: 'decimal', value: fmtPct(a.sharePct ?? 100), placeholder: '100 (50 si es a medias)' })),
+    state.loans.length ? field('Deuda asociada (opcional)', h('select', { name: 'loanId' }, h('option', { value: '' }, '— ninguna —'),
+      state.loans.map((l) => h('option', { value: l.id, selected: a.loanId === l.id }, l.name)))) : null,
+  ];
+}
+
+function readAssetForm(d, isNew) {
+  const share = parseAmount(d.sharePct || '100');
+  if (!d.name.trim() || share === null || share <= 0 || share > 10000 || !ASSET_TYPES[d.type]) return null;
+  const out = { name: d.name.trim(), type: d.type, sharePct: share / 100, loanId: d.loanId || null };
+  if (isNew) {
+    const cents = parseAmount(d.value); const date = parseDate(d.date);
+    if (cents === null || cents < 0 || !date) return null;
+    out.valuations = [{ date, cents }];
+  }
+  return out;
+}
+
+function assetForm() {
+  return h('form', { class: 'grid2', onsubmit: async (e) => {
+    e.preventDefault();
+    const data = readAssetForm(formData(e.target), true);
+    if (!data) return flash('Revisa nombre, valor, fecha y tu parte (entre 0 y 100 %).', 'err');
+    const a = { id: uid(), ...data };
+    await db.put('assets', a);
+    state.assets.push(a);
+    flash('Bien añadido a tu patrimonio.');
+  } }, assetFields(), h('button', { type: 'submit' }, 'Añadir'));
+}
+
+function valuationsCard(a, save, { title, help, label }) {
+  const vals = [...(a.valuations || [])].sort((x, y) => y.date.localeCompare(x.date));
+  return card(h('h2', {}, title),
+    h('p', { class: 'muted' }, help),
+    vals.length ? h('ul', { class: 'plain' }, vals.map((v) => h('li', { class: 'row' },
+      h('span', {}, v.date.split('-').reverse().join('/')), h('span', { class: 'money' }, eur(v.cents)),
+      h('button', { class: 'icon', title: 'Borrar', onclick: async () => { a.valuations = a.valuations.filter((x) => x !== v); await save(); } }, '×')))) : null,
+    h('form', { class: 'grid2', onsubmit: async (e) => {
+      e.preventDefault();
+      const d = formData(e.target);
+      const cents = parseAmount(d.cents); const date = parseDate(d.date);
+      if (cents === null || cents < 0 || !date) return flash('Importe o fecha no válidos.', 'err');
+      a.valuations = (a.valuations || []).filter((x) => x.date !== date).concat({ date, cents });
+      await save();
+    } },
+    field(label, h('input', { name: 'cents', inputmode: 'decimal', required: true })),
+    field('A fecha', h('input', { type: 'date', name: 'date', value: todayISO(), required: true })),
+    h('button', { type: 'submit' }, 'Guardar valor')));
+}
+
+function deleteAssetButton(a, text) {
+  let confirmDel = false;
+  return h('button', { class: 'danger', onclick: async (e) => {
+    if (!confirmDel) { confirmDel = true; e.target.textContent = 'Pulsa otra vez para borrar definitivamente'; return; }
+    await db.remove('assets', a.id);
+    state.assets = state.assets.filter((x) => x.id !== a.id);
+    state.openAssetId = null;
+    flash(`${a.name} borrado.`);
+  } }, text);
+}
+
+function propertyDetail(a, today) {
+  const save = async () => { await db.put('assets', a); render(); };
+  const v = assetValue(a, today);
+  const loan = a.loanId ? state.loans.find((l) => l.id === a.loanId) : null;
+  const owed = loan ? mine(loan, pendingAt(loan, today)) : 0;
+  return [
+    h('button', { class: 'link', onclick: () => { state.openAssetId = null; render(); } }, '← Volver'),
+    card(h('h2', {}, `${ASSET_TYPES[a.type]?.icon || ''} ${a.name}`),
+      h('div', { class: 'kpis' },
+        h('div', {}, h('small', {}, (a.sharePct ?? 100) < 100 ? `Valor (tu parte, ${fmtPct(a.sharePct)} %)` : 'Valor'), money(v, 'big')),
+        loan ? h('div', {}, h('small', {}, `Deuda: ${loan.name}`), money(-owed)) : null,
+        loan ? h('div', {}, h('small', {}, 'Libre de deuda'), money(v - owed)) : null),
+      h('p', { class: 'muted' }, a.type === 'vehiculo' ? 'Un vehículo pierde valor cada año: actualízalo de vez en cuando (por ejemplo, con lo que te darían en una tasación).' : 'Usa un valor de mercado prudente (tasación o precio de pisos parecidos) y actualízalo de vez en cuando.')),
+    valuationsCard(a, save, { title: 'Historial de valor', help: 'El patrimonio usa el valor más reciente. Indica el valor total del bien; se aplica tu parte automáticamente.', label: 'Valor total (€)' }),
+    card(h('details', {}, h('summary', {}, 'Editar o borrar'),
+      h('form', { class: 'grid2', onsubmit: async (e) => {
+        e.preventDefault();
+        const data = readAssetForm(formData(e.target), false);
+        if (!data) return flash('Revisa nombre y tu parte (entre 0 y 100 %).', 'err');
+        Object.assign(a, data);
+        await save();
+        flash('Bien actualizado.');
+      } }, assetFields(a), h('button', { type: 'submit' }, 'Guardar cambios')),
+      deleteAssetButton(a, 'Borrar bien'))),
+  ];
+}
+
+function pensionForm(p = {}) {
+  return h('form', { class: 'grid2', onsubmit: async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    if (!d.name.trim()) return flash('Ponle un nombre al plan.', 'err');
+    if (p.id) {
+      p.name = d.name.trim(); p.lender = (d.lender || '').trim();
+      await db.put('assets', p);
+      return flash('Plan actualizado.');
+    }
+    const plan = { id: uid(), type: 'pension', name: d.name.trim(), lender: (d.lender || '').trim(), contributions: [], valuations: [] };
+    if (d.value) {
+      const cents = parseAmount(d.value); const date = parseDate(d.date);
+      if (cents === null || cents < 0 || !date) return flash('Revisa el valor actual y su fecha.', 'err');
+      plan.valuations.push({ date, cents });
+      plan.initial = { date, cents };
+    }
+    await db.put('assets', plan);
+    state.assets.push(plan);
+    state.openAssetId = plan.id;
+    flash('Plan creado. Ya puedes añadir aportaciones.');
+  } },
+  field('Nombre', h('input', { name: 'name', required: true, value: p.name || '', placeholder: 'Plan de pensiones ING' })),
+  field('Gestora o banco', h('input', { name: 'lender', value: p.lender || '' })),
+  p.id ? null : field('Valor actual (€, opcional)', h('input', { name: 'value', inputmode: 'decimal', placeholder: 'Lo que tienes ya acumulado' })),
+  p.id ? null : field('A fecha de', h('input', { type: 'date', name: 'date', value: todayISO() })),
+  h('button', { type: 'submit' }, p.id ? 'Guardar cambios' : 'Crear plan'));
+}
+
+// Límite general de aportación con derecho a reducción en el IRPF (aportaciones individuales).
+const PENSION_LIMIT = 150000;
+
+function pensionDetail(p, today) {
+  const save = async () => { await db.put('assets', p); render(); };
+  const st = pensionStats(p, today);
+  const year = today.slice(0, 4);
+  const contribs = [...(p.contributions || [])].sort((a, b) => b.date.localeCompare(a.date));
+  const byYear = new Map();
+  for (const c of contribs) byYear.set(c.date.slice(0, 4), (byYear.get(c.date.slice(0, 4)) || 0) + c.cents);
+  return [
+    h('button', { class: 'link', onclick: () => { state.openAssetId = null; render(); } }, '← Volver'),
+    card(h('h2', {}, `🧓 ${p.name}`), p.lender ? h('p', { class: 'muted' }, p.lender) : null,
+      h('div', { class: 'kpis' },
+        h('div', {}, h('small', {}, 'Valor estimado'), money(st.value, 'big')),
+        h('div', {}, h('small', {}, p.initial ? 'Capital invertido' : 'Total aportado'), money(st.invested)),
+        h('div', {}, h('small', {}, 'Rentabilidad'), st.valuation ? money(st.gain) : h('span', { class: 'muted' }, '—'))),
+      h('p', { class: 'muted small' }, st.valuation
+        ? `Valor = último valor de la gestora (${st.valuation.date.split('-').reverse().join('/')}) + aportaciones posteriores.`
+        : 'Sin valor de la gestora, el valor es la suma de tus aportaciones. Apunta el valor real abajo para ver la rentabilidad.',
+        p.initial ? ` Capital invertido = ${eur(p.initial.cents)} que ya tenía el plan el ${p.initial.date.split('-').reverse().join('/')} + aportaciones posteriores.` : ''),
+      h('h2', {}, `Aportado en ${year}`),
+      h('div', { class: 'meter' }, h('div', { style: `width:${Math.min(100, (st.contributedYear / PENSION_LIMIT) * 100).toFixed(1)}%` })),
+      h('p', { class: 'small' }, `${eur(st.contributedYear)} de ${eur(PENSION_LIMIT)} (límite general de aportación individual que reduce la base del IRPF). `,
+        h('span', { class: 'muted' }, 'Los planes de empresa y algunos casos especiales tienen límites mayores: compruébalo con tu gestora.'))),
+    card(h('h2', {}, 'Añadir aportación'),
+      h('form', { class: 'grid2', onsubmit: async (e) => {
+        e.preventDefault();
+        const d = formData(e.target);
+        const cents = parseAmount(d.amount); const date = parseDate(d.date);
+        if (!cents || cents <= 0 || !date) return flash('Revisa importe y fecha.', 'err');
+        p.contributions = (p.contributions || []).concat({ id: uid(), date, cents });
+        await save();
+        flash(`Aportación de ${eur(cents)} añadida.`);
+      } },
+      field('Importe (€)', h('input', { name: 'amount', inputmode: 'decimal', required: true, placeholder: '100' })),
+      field('Fecha', h('input', { type: 'date', name: 'date', value: today, required: true })),
+      h('button', { type: 'submit' }, 'Añadir aportación')),
+      h('p', { class: 'muted small' }, 'Si la aportación sale de una cuenta importada, ese movimiento va a la categoría "Plan de pensiones", que no cuenta como gasto.')),
+    card(h('h2', {}, `Aportaciones (${contribs.length})`),
+      byYear.size > 1 ? h('p', { class: 'muted small' }, [...byYear.entries()].map(([y, c]) => `${y}: ${eur(c)}`).join(' · ')) : null,
+      contribs.length ? h('ul', { class: 'plain' }, contribs.map((c) => h('li', { class: 'row' },
+        h('span', {}, c.date.split('-').reverse().join('/')), h('span', { class: 'money' }, eur(c.cents)),
+        h('button', { class: 'icon', title: 'Borrar', onclick: async () => { p.contributions = p.contributions.filter((x) => x !== c); await save(); } }, '×'))))
+        : h('p', { class: 'muted' }, 'Aún no hay aportaciones.')),
+    valuationsCard(p, save, { title: 'Valor según la gestora', help: 'Opcional. Apunta de vez en cuando el valor que aparece en tu extracto del plan para ver la rentabilidad real.', label: 'Valor del plan (€)' }),
+    card(h('details', {}, h('summary', {}, 'Editar o borrar'), pensionForm(p), deleteAssetButton(p, 'Borrar plan'))),
+  ];
+}
+
 // ---------------------------------------------------------------- Plan
 
 function statusLine(ok, text) {
@@ -822,7 +1272,7 @@ function viewPlan() {
 // ---------------------------------------------------------------- Ajustes
 
 function viewAjustes() {
-  return [accountsCard(), importCard(), backupCard(), categoriesCard(), rulesCard(), aboutCard()];
+  return [appearanceCard(), accountsCard(), importCard(), backupCard(), familiesCard(), categoriesCard(), rulesCard(), aboutCard()];
 }
 
 function accountsCard() {
@@ -1093,41 +1543,103 @@ function backupCard() {
       h('button', { type: 'submit', class: 'danger' }, 'Restaurar'))));
 }
 
+function appearanceCard() {
+  const opts = { system: '📱 Como el sistema', light: '☀️ Claro', dark: '🌙 Oscuro' };
+  return card(h('h2', {}, 'Apariencia'),
+    h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Tema' }, Object.entries(opts).map(([k, v]) =>
+      h('button', { type: 'button', role: 'radio', 'aria-checked': String(state.theme === k), class: state.theme === k ? 'on' : '', onclick: () => setTheme(k) }, v))),
+    h('p', { class: 'muted small' }, '"Como el sistema" cambia solo entre claro y oscuro según el ajuste del iPhone.'));
+}
+
+function familiesCard() {
+  const count = (id) => state.categories.filter((c) => c.familyId === id).length;
+  const fams = sortedFamilies();
+  const saveFam = async (f) => { await db.put('families', f); };
+  return card(h('details', {}, h('summary', {}, `Familias de categorías (${fams.length})`),
+    h('p', { class: 'muted' }, 'Agrupan las categorías en el resumen. Cambia el nombre o el icono (un emoji) y el orden. Para mover una categoría de familia, usa la lista de Categorías de abajo.'),
+    h('ul', { class: 'plain' }, fams.map((f, i) => {
+      let confirmDel = false;
+      return h('li', { class: 'famedit' },
+        h('input', { class: 'emoji', value: f.icon || '', maxlength: 4, 'aria-label': 'Icono', onchange: async (e) => { f.icon = e.target.value.trim(); await saveFam(f); render(); } }),
+        h('input', { value: f.name, 'aria-label': 'Nombre', onchange: async (e) => { if (!e.target.value.trim()) return render(); f.name = e.target.value.trim(); await saveFam(f); render(); } }),
+        h('small', { class: 'muted' }, count(f.id)),
+        h('button', { class: 'icon', title: 'Subir', disabled: i === 0, onclick: async () => {
+          const prev = fams[i - 1];
+          fams.forEach((x, k) => { x.order = k; });
+          [prev.order, f.order] = [f.order, prev.order];
+          await db.putMany('families', fams);
+          render();
+        } }, '↑'),
+        h('button', { class: 'icon', title: 'Borrar', onclick: async (e) => {
+          if (!confirmDel) { confirmDel = true; e.target.textContent = '¿Borrar?'; return; }
+          const cats = state.categories.filter((c) => c.familyId === f.id);
+          for (const c of cats) c.familyId = null;
+          await db.putMany('categories', cats);
+          await db.remove('families', f.id);
+          state.families = state.families.filter((x) => x.id !== f.id);
+          flash(`Familia "${f.name}" borrada; ${cats.length} categorías quedan sin familia.`);
+        } }, '×'));
+    })),
+    h('form', { class: 'famedit', onsubmit: async (e) => {
+      e.preventDefault();
+      const d = formData(e.target);
+      if (!d.name.trim()) return;
+      const f = { id: uid(), name: d.name.trim(), icon: (d.icon || '').trim(), order: fams.length };
+      await db.put('families', f);
+      state.families.push(f);
+      flash('Familia creada. Asígnale categorías en la lista de Categorías.');
+    } },
+    h('input', { class: 'emoji', name: 'icon', placeholder: '🐶', maxlength: 4, 'aria-label': 'Icono' }),
+    h('input', { name: 'name', required: true, placeholder: 'Nueva familia (p. ej. Mascotas)' }),
+    h('button', { type: 'submit' }, 'Añadir'))));
+}
+
 function categoriesCard() {
   const kinds = { gasto: 'Gasto', ingreso: 'Ingreso', traspaso: 'Traspaso (no cuenta como gasto ni ingreso)' };
+  const famName = (c) => famById(c.familyId)?.name || '~';
   return card(h('details', {}, h('summary', {}, `Categorías (${state.categories.length})`),
-    h('ul', { class: 'plain' }, [...state.categories].sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name, 'es')).map((c) =>
-      h('li', { class: 'row' }, h('span', {}, `${c.name} `, h('small', { class: 'muted' }, kinds[c.kind].split(' ')[0])),
-        h('select', { class: 'mini', title: 'Mover todos sus movimientos a otra categoría', onchange: (e) => e.target.value && mergeCategory(c, e.target.value) },
-          h('option', { value: '' }, 'Mover a…'),
-          [...state.categories].filter((x) => x.id !== c.id).sort((a, b) => a.name.localeCompare(b.name, 'es')).map((x) => h('option', { value: x.id }, x.name))),
-        c.kind === 'gasto' ? h('button', { class: 'chip', title: 'Para el plan: gasto necesario o prescindible', onclick: async () => {
-          c.need = !isNeed(c);
-          await db.put('categories', c);
-          render();
-        } }, isNeed(c) ? 'Necesario' : 'Prescindible') : null,
-        h('button', { class: 'icon', title: 'Borrar', onclick: async () => {
-          await db.remove('categories', c.id);
-          state.categories = state.categories.filter((x) => x.id !== c.id);
-          const orphanRules = state.rules.filter((r) => r.categoryId === c.id);
-          for (const r of orphanRules) await db.remove('rules', r.id);
-          state.rules = state.rules.filter((r) => r.categoryId !== c.id);
-          const txs = state.transactions.filter((t) => t.categoryId === c.id);
-          for (const t of txs) { t.categoryId = null; t.manualCategory = false; }
-          await db.putMany('transactions', txs);
-          flash(`Categoría borrada; ${txs.length} movimientos quedan sin categoría.`);
-        } }, '×')))),
+    h('p', { class: 'muted' }, 'Elige la familia de cada categoría y, en los gastos, si es necesario o prescindible (toca la etiqueta para cambiarlo).'),
+    h('ul', { class: 'plain' }, [...state.categories].sort((a, b) => famName(a).localeCompare(famName(b), 'es') || a.name.localeCompare(b.name, 'es')).map((c) =>
+      h('li', { class: 'catedit' },
+        h('div', { class: 'row' }, h('span', {}, `${famById(c.familyId)?.icon || ''} ${c.name} `.trim(), ' ', h('small', { class: 'muted' }, kinds[c.kind].split(' ')[0])),
+          h('span', { class: 'row' },
+            c.kind === 'gasto' ? h('button', { class: `chip ${isNeed(c) ? '' : 'want'}`, title: 'Gasto necesario o prescindible', onclick: async () => {
+              c.need = !isNeed(c);
+              await db.put('categories', c);
+              render();
+            } }, isNeed(c) ? 'Necesario' : '✂️ Prescindible') : null,
+            h('button', { class: 'icon', title: 'Borrar', onclick: async () => {
+              await db.remove('categories', c.id);
+              state.categories = state.categories.filter((x) => x.id !== c.id);
+              const orphanRules = state.rules.filter((r) => r.categoryId === c.id);
+              for (const r of orphanRules) await db.remove('rules', r.id);
+              state.rules = state.rules.filter((r) => r.categoryId !== c.id);
+              const txs = state.transactions.filter((t) => t.categoryId === c.id);
+              for (const t of txs) { t.categoryId = null; t.manualCategory = false; }
+              await db.putMany('transactions', txs);
+              flash(`Categoría borrada; ${txs.length} movimientos quedan sin categoría.`);
+            } }, '×'))),
+        h('div', { class: 'row' },
+          h('select', { class: 'mini', title: 'Familia', 'aria-label': `Familia de ${c.name}`, onchange: async (e) => {
+            c.familyId = e.target.value || null;
+            await db.put('categories', c);
+            render();
+          } }, h('option', { value: '' }, 'Sin familia'), sortedFamilies().map((f) => h('option', { value: f.id, selected: c.familyId === f.id }, `${f.icon || ''} ${f.name}`.trim()))),
+          h('select', { class: 'mini', title: 'Mover todos sus movimientos a otra categoría', onchange: (e) => e.target.value && mergeCategory(c, e.target.value) },
+            h('option', { value: '' }, 'Fusionar en…'),
+            [...state.categories].filter((x) => x.id !== c.id).sort((a, b) => a.name.localeCompare(b.name, 'es')).map((x) => h('option', { value: x.id }, x.name))))))),
     h('form', { class: 'grid2', onsubmit: async (e) => {
       e.preventDefault();
       const d = formData(e.target);
       if (!d.name.trim()) return;
-      const c = { id: uid(), name: d.name.trim(), kind: d.kind };
+      const c = { id: uid(), name: d.name.trim(), kind: d.kind, familyId: d.familyId || null };
       await db.put('categories', c);
       state.categories.push(c);
       flash('Categoría creada.');
     } },
     field('Nombre', h('input', { name: 'name', required: true })),
     field('Tipo', h('select', { name: 'kind' }, Object.entries(kinds).map(([k, v]) => h('option', { value: k }, v)))),
+    field('Familia', h('select', { name: 'familyId' }, h('option', { value: '' }, 'Sin familia'), sortedFamilies().map((f) => h('option', { value: f.id }, `${f.icon || ''} ${f.name}`.trim())))),
     h('button', { type: 'submit' }, 'Añadir'))));
 }
 
@@ -1196,6 +1708,26 @@ function updateEye() {
   setPrivacy(state.hidden);
 }
 
+// Tema claro/oscuro. 'system' sigue el ajuste del iPhone. js/theme.js lo aplica antes de pintar para evitar parpadeos.
+const darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+const isDark = () => state.theme === 'dark' || (state.theme === 'system' && !!darkQuery?.matches);
+function applyTheme() {
+  const root = document.documentElement;
+  if (state.theme === 'system') delete root.dataset.theme; else root.dataset.theme = state.theme;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', isDark() ? '#0f1115' : '#f4f5f7');
+  const b = document.getElementById('theme');
+  if (b) {
+    b.textContent = isDark() ? '☀️' : '🌙';
+    b.setAttribute('aria-label', isDark() ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro');
+  }
+}
+function setTheme(t) {
+  state.theme = t;
+  try { localStorage.setItem('tema', t); } catch { /* sin almacenamiento */ }
+  applyTheme();
+  render();
+}
+
 // Muestra el último mes con movimientos (si aún no hay movimientos del mes en curso).
 function goToLatestMonth() {
   const last = state.transactions.reduce((m, t) => (t.date > m ? t.date : m), '');
@@ -1211,6 +1743,9 @@ async function start() {
     render();
   });
   updateEye();
+  applyTheme();
+  document.getElementById('theme').addEventListener('click', () => setTheme(isDark() ? 'light' : 'dark'));
+  darkQuery?.addEventListener?.('change', applyTheme);
   try {
     await load();
     state.meta.persisted = await db.requestPersistence();
