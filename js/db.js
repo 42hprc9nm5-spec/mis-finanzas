@@ -1,8 +1,10 @@
 // Almacenamiento local en IndexedDB. Nada sale del dispositivo.
 
 const DB_NAME = 'finanzas';
-const VERSION = 1;
-export const STORES = ['accounts', 'transactions', 'categories', 'rules', 'loans', 'meta'];
+// v2: añade familias de categorías y bienes (propiedades y planes de pensiones).
+// onupgradeneeded solo crea los almacenes que faltan: los datos existentes no se tocan.
+const VERSION = 2;
+export const STORES = ['accounts', 'transactions', 'categories', 'rules', 'loans', 'meta', 'families', 'assets'];
 
 let dbPromise;
 
@@ -22,8 +24,14 @@ function open() {
         }
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // Si otra pestaña abre una versión más nueva, cerramos para no bloquear su actualización.
+      db.onversionchange = () => { db.close(); dbPromise = null; };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('Cierra las otras pestañas de la app para actualizarla.'));
   });
   return dbPromise;
 }

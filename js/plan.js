@@ -53,12 +53,16 @@ export function simulatePayoff(debts, extra = 0, strategy = 'avalanche', maxMont
   };
 }
 
-// Gastos "necesarios" frente a "prescindibles" para la regla 50/30/20.
-const NEEDS = ['supermercado', 'alimentacion', 'vivienda', 'hogar', 'hipoteca', 'alquiler', 'suministros', 'luz', 'agua', 'gas',
-  'telefono', 'internet', 'salud', 'farmacia', 'seguro', 'transporte', 'combustible', 'gasolina', 'educacion', 'impuesto',
-  'prestamo', 'comunidad', 'guarderia', 'colegio', 'mantenimiento de vehiculo', 'sindicato'];
+// Gastos "necesarios" frente a "prescindibles" (regla 50/30/20 y detalle de prescindibles).
+// Por defecto solo es prescindible lo que encaja con esta lista; lo demás se considera necesario
+// (mejor no inflar los prescindibles con categorías dudosas como "Efectivo" o "Comisiones").
+// Cada categoría se puede cambiar a mano en Ajustes → Categorías.
+const WANTS = ['ocio', 'restaurante', 'restauracion', 'bares', 'cafeteria', 'copas', 'comida rapida', 'viaje', 'vacaciones',
+  'hotel', 'alojamiento', 'suscripcion', 'streaming', 'ropa', 'calzado', 'moda', 'complementos', 'compras', 'cine',
+  'espectaculo', 'concierto', 'regalo', 'loteria', 'apuesta', 'juego', 'belleza', 'peluqueria', 'estetica', 'tabaco',
+  'videojuego', 'hobby', 'aficion', 'gimnasio', 'deporte', 'cultura', 'libreria', 'musica', 'electronica', 'delivery'];
 
 export function defaultNeed(categoryName) {
   const w = ` ${words(categoryName)} `;
-  return NEEDS.some((k) => w.includes(` ${k}`));
+  return !WANTS.some((k) => w.includes(` ${k}`));
 }

@@ -124,3 +124,80 @@ test('clasificación necesario/prescindible', () => {
   assert.ok(!defaultNeed('Cafeterías y restaurantes'));
   assert.ok(!defaultNeed('Ropa y complementos'));
 });
+
+import { guessFamilyKey, groupByFamily, pensionStats, assetValue, txDateRange, lastDayOfMonth } from '../js/wealth.js';
+
+test('prescindibles por defecto: solo lo que encaja con la lista', () => {
+  assert.ok(!defaultNeed('Ocio'));
+  assert.ok(!defaultNeed('Suscripciones'));
+  assert.ok(!defaultNeed('Restaurantes'));
+  assert.ok(defaultNeed('Efectivo'));
+  assert.ok(defaultNeed('Comisiones bancarias'));
+  assert.ok(defaultNeed('Otros gastos'));
+});
+
+test('familia por defecto de cada categoría', () => {
+  assert.equal(guessFamilyKey('Supermercado', 'gasto'), 'alimentacion');
+  assert.equal(guessFamilyKey('Préstamos e hipoteca', 'gasto'), 'finanzas');
+  assert.equal(guessFamilyKey('Gasolina y combustible', 'gasto'), 'transporte'); // "gas" no debe llevarlo a hogar
+  assert.equal(guessFamilyKey('Suministros', 'gasto'), 'hogar');
+  assert.equal(guessFamilyKey('Restaurantes', 'gasto'), 'ocio');
+  assert.equal(guessFamilyKey('Farmacia', 'gasto'), 'salud');
+  assert.equal(guessFamilyKey('Cosa rara', 'gasto'), 'otros');
+  assert.equal(guessFamilyKey('Nómina', 'ingreso'), 'ingresos');
+  assert.equal(guessFamilyKey('Ahorro', 'traspaso'), 'traspasos');
+});
+
+test('agrupar gastos por familia', () => {
+  const families = [{ id: 'f1', name: 'Alimentación', order: 0 }, { id: 'f2', name: 'Ocio', order: 1 }];
+  const categories = [{ id: 'a', familyId: 'f1' }, { id: 'b', familyId: 'f2' }, { id: 'c', familyId: 'f2' }, { id: 'd', familyId: 'borrada' }];
+  const g = groupByFamily([
+    { id: 'a', name: 'Super', cents: 30000 }, { id: 'b', name: 'Bares', cents: 10000 }, { id: 'c', name: 'Cine', cents: 25000 },
+    { id: 'd', name: 'X', cents: 500 }, { id: '', name: 'Sin categoría', cents: 700 },
+  ], categories, families);
+  assert.deepEqual(g.map((x) => [x.id, x.cents]), [['f2', 35000], ['f1', 30000], ['', 1200]]);
+  assert.deepEqual(g[0].cats.map((c) => c.id), ['c', 'b']); // ordenadas por importe
+  assert.equal(g[2].name, 'Sin familia');
+});
+
+test('plan de pensiones: valor, aportado y rentabilidad', () => {
+  const p = { type: 'pension', contributions: [
+    { date: '2025-03-01', cents: 100000 }, { date: '2026-01-10', cents: 50000 }, { date: '2026-06-01', cents: 50000 }, { date: '2027-01-01', cents: 9999 },
+  ], valuations: [] };
+  let st = pensionStats(p, '2026-12-05');
+  assert.equal(st.contributed, 200000);
+  assert.equal(st.contributedYear, 100000);
+  assert.equal(st.value, 200000); // sin valoración: suma de aportaciones
+  p.valuations = [{ date: '2026-01-10', cents: 160000 }]; // incluye la aportación de ese día
+  st = pensionStats(p, '2026-12-05');
+  assert.equal(st.value, 210000);
+  assert.equal(st.gain, 10000);
+});
+
+test('valor de un bien con tu parte y la última valoración', () => {
+  const a = { type: 'vivienda', sharePct: 50, valuations: [{ date: '2024-01-01', cents: 20000000 }, { date: '2026-06-01', cents: 24000000 }] };
+  assert.equal(assetValue(a, '2026-12-05'), 12000000);
+  assert.equal(assetValue(a, '2025-01-01'), 10000000);
+  assert.equal(assetValue(a, '2023-01-01'), 10000000); // antes de la primera valoración usa la primera
+  assert.equal(assetValue({ type: 'vehiculo', valuations: [] }, '2026-12-05'), 0);
+});
+
+test('rangos de fechas del filtro de movimientos', () => {
+  assert.equal(txDateRange('todos', '2026-02'), null);
+  assert.deepEqual(txDateRange('mes', '2028-02'), { from: '2028-02-01', to: '2028-02-29' });
+  assert.deepEqual(txDateRange('rango', '2026-02', '2026-03-10', '2026-01-05'), { from: '2026-01-05', to: '2026-03-10' });
+  assert.deepEqual(txDateRange('rango', '2026-02', '', '2026-01-05'), { from: '0000-01-01', to: '2026-01-05' });
+  assert.equal(lastDayOfMonth('2026-12'), '2026-12-31');
+});
+
+test('plan de pensiones con saldo inicial: la rentabilidad no cuenta lo que ya tenía', () => {
+  const p = { type: 'pension', initial: { date: '2026-01-01', cents: 500000 }, valuations: [{ date: '2026-01-01', cents: 500000 }],
+    contributions: [{ date: '2026-03-01', cents: 15000 }] };
+  let st = pensionStats(p, '2026-12-05');
+  assert.equal(st.value, 515000);
+  assert.equal(st.invested, 515000);
+  assert.equal(st.gain, 0);
+  p.valuations.push({ date: '2026-11-30', cents: 540000 });
+  st = pensionStats(p, '2026-12-05');
+  assert.equal(st.gain, 25000);
+});
