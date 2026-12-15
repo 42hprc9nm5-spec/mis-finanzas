@@ -56,7 +56,14 @@ export const ASSET_TYPES = {
   terreno: { label: 'Terreno o local', icon: '🏗️' },
   otro: { label: 'Otro bien', icon: '💎' },
   pension: { label: 'Plan de pensiones', icon: '🧓' },
+  fondo: { label: 'Fondo de inversión', icon: '📈' },
+  accion: { label: 'Acciones / ETF', icon: '📊' },
 };
+
+export const INVESTMENT_TYPES = ['fondo', 'accion'];
+export const isInvestment = (a) => INVESTMENT_TYPES.includes(a.type);
+// Clase de bien para agrupar el patrimonio: 'pension' | 'inversion' | 'bien'.
+export const assetClass = (a) => (a.type === 'pension' ? 'pension' : isInvestment(a) ? 'inversion' : 'bien');
 
 // Última valoración con fecha <= dateISO (o null).
 export function valuationAt(valuations, dateISO) {
@@ -86,9 +93,63 @@ export function pensionStats(p, dateISO) {
   return { value, contributed, contributedYear, invested, gain: value - invested, valuation: val };
 }
 
+// Fondos y acciones. Se guardan operaciones y precios:
+//   a.ops    = [{ id, date, kind: 'compra'|'venta', units, cents }]   cents = importe total con comisiones
+//   a.prices = [{ date, pu }]   pu = precio por participación/acción en diezmilésimas de euro (12,3456 € = 123456)
+// El coste de lo que vendes se calcula a coste medio (Hacienda usa FIFO: la ganancia fiscal puede ser distinta).
+// Sin ningún precio apuntado se usa el precio de la última operación.
+export function investmentStats(a, dateISO) {
+  const ops = (a.ops || []).filter((o) => o.date <= dateISO)
+    .sort((x, y) => x.date.localeCompare(y.date) || (x.kind === 'compra' ? -1 : 1));
+  let units = 0, cost = 0, realized = 0, bought = 0, sold = 0;
+  let lastOp = null;
+  for (const o of ops) {
+    if (!(o.units > 0)) continue;
+    if (o.kind === 'venta') {
+      const u = Math.min(o.units, units);
+      const avg = units > 0 ? cost / units : 0;
+      const c = Math.round(avg * u);
+      realized += o.cents - c;
+      cost -= c; units -= u; sold += o.cents;
+      if (units < 1e-9) { units = 0; cost = 0; }
+    } else {
+      units += o.units; cost += o.cents; bought += o.cents;
+    }
+    lastOp = o;
+  }
+  // Precio: el más reciente entre el último apuntado y el de la última operación (a igual fecha, el apuntado).
+  const price = valuationAt(a.prices, dateISO);
+  const fromOp = lastOp && opPrice(lastOp) ? { date: lastOp.date, pu: opPrice(lastOp) } : null;
+  const usedOp = fromOp && (!price || fromOp.date > price.date);
+  const chosen = usedOp ? fromOp : price;
+  const pu = chosen ? chosen.pu : null, priceDate = chosen ? chosen.date : null, priceFromOp = !!usedOp;
+  const value = pu == null ? cost : Math.round((units * pu) / 100);
+  const gain = value - cost;
+  return { units: round6(units), cost, value, gain, gainPct: cost > 0 ? gain / cost : null, realized, bought, sold, pu, priceDate, priceFromOp };
+}
+// Precio implícito de una operación (importe / unidades), en diezmilésimas de euro.
+const opPrice = (o) => (o.units > 0 ? Math.round((o.cents * 100) / o.units) : null);
+const round6 = (n) => Math.round(n * 1e6) / 1e6;
+
+// Convierte "12,3456" o "12.3456" a diezmilésimas de euro. null si no es válido.
+export function parsePrice(text) {
+  const s = String(text ?? '').trim().replace(/\s|€/g, '');
+  if (!/^\d{1,3}(\.\d{3})*(,\d+)?$|^\d+([.,]\d+)?$/.test(s)) return null;
+  const n = Number(/,/.test(s) ? s.replace(/\./g, '').replace(',', '.') : s);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 10000) : null;
+}
+// Convierte "10,5" / "10.5" / "0,123456" participaciones a número (hasta 6 decimales). null si no es válido.
+export function parseUnits(text) {
+  const s = String(text ?? '').trim().replace(/\s/g, '');
+  if (!/^\d+([.,]\d{1,6})?$/.test(s)) return null;
+  const n = Number(s.replace(',', '.'));
+  return n > 0 ? n : null;
+}
+
 // Valor de un bien a una fecha, ya multiplicado por tu parte.
 export function assetValue(a, dateISO) {
   if (a.type === 'pension') return pensionStats(a, dateISO).value;
+  if (isInvestment(a)) return investmentStats(a, dateISO).value;
   const v = valuationAt(a.valuations, dateISO) || [...(a.valuations || [])].sort((x, y) => x.date.localeCompare(y.date))[0];
   return v ? Math.round(v.cents * shareOf(a)) : 0;
 }

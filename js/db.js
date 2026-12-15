@@ -3,8 +3,9 @@
 const DB_NAME = 'finanzas';
 // v2: añade familias de categorías y bienes (propiedades y planes de pensiones).
 // onupgradeneeded solo crea los almacenes que faltan: los datos existentes no se tocan.
-const VERSION = 2;
-export const STORES = ['accounts', 'transactions', 'categories', 'rules', 'loans', 'meta', 'families', 'assets'];
+// v3: añade 'receipts' (fotos de tiques, como JPEG en data URL, enlazadas a un movimiento por txId).
+const VERSION = 3;
+export const STORES = ['accounts', 'transactions', 'categories', 'rules', 'loans', 'meta', 'families', 'assets', 'receipts'];
 
 let dbPromise;
 
@@ -48,6 +49,15 @@ export async function getAll(store) {
   const db = await open();
   return new Promise((resolve, reject) => {
     const req = db.transaction(store).objectStore(store).getAll();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function get(store, id) {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(store).objectStore(store).get(id);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
