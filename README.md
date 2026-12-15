@@ -21,10 +21,12 @@ No tiene servidor: todo se guarda en IndexedDB del navegador del iPhone. Única 
 - **Plan**: equilibrio 50/30/20 con gastos necesarios/prescindibles, ratio de endeudamiento, colchón, dónde recortar y simulador de pago de deudas (avalancha y bola de nieve).
 - **Copia de seguridad cifrada** (AES-256-GCM, clave derivada con PBKDF2 600.000 iteraciones).
 
-- **Bloqueo con Face ID / Touch ID** (`js/lock.js`): WebAuthn con el autenticador del dispositivo más código de respaldo (PBKDF2). Es un bloqueo de pantalla, no cifra los datos locales. Tapa el contenido en el selector de apps.
+- **Face ID y cifrado** (`js/lock.js`, `js/db.js`): interruptor en Ajustes. Desbloqueo con Face ID/Touch ID (WebAuthn) y, si falla, teclado de código de 6 cifras. Con él activado cada registro de IndexedDB se guarda cifrado (AES-256-GCM; los movimientos llevan un HMAC del hash para detectar duplicados). La clave maestra se guarda envuelta con el código (PBKDF2 600.000) y con Face ID (extensión PRF de la llave de acceso si el iPhone la ofrece; si no, clave no exportable del navegador tras verificar Face ID). Al volver tras el tiempo elegido se recarga la app para borrar la clave de memoria.
+- **Bienvenida**: 4 pantallas la primera vez, con opción de activar Face ID.
 - **Copia en iCloud**: la copia cifrada se envía con la hoja de compartir de iOS a "Guardar en Archivos" → iCloud Drive; opcionalmente se recuerda la contraseña para copias de un toque.
 - **Recomendar la app**: hoja de compartir del sistema y enlaces directos a WhatsApp, Telegram, Mensajes, correo, X, Facebook y LinkedIn. `APP_URL` en `js/app.js` debe cambiar a la ficha de la App Store cuando exista.
-- `privacy.html`: política de privacidad (la pide la App Store).
+- `privacy.html`: política de privacidad (la pide la App Store); en la app se abre en una hoja propia.
+- `LICENSE`: todos los derechos reservados (el repositorio es visible, pero no es código abierto).
 
 ## Limitaciones conocidas
 - El capital pendiente es una **estimación**: el banco puede calcular intereses por días y redondear distinto.

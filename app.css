@@ -330,17 +330,43 @@ button.clip { padding: 0 4px; font-size: 1rem; }
 .bigvalue { display: flex; flex-direction: column; margin: 4px 0 8px; }
 .bigvalue .money.big { font-size: 1.8rem; letter-spacing: -.02em; }
 
-/* Bloqueo con Face ID / código */
-#lock { position: fixed; inset: 0; z-index: 1000; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; }
+/* Bloqueo tipo banca: Face ID + teclado de código */
+#lock { position: fixed; inset: 0; z-index: 1000; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px 24px calc(24px + env(safe-area-inset-bottom)); text-align: center; }
 #lock[hidden] { display: none; }
-#lock img { border-radius: 18px; }
-#lock h2 { margin: 0; font-size: 1.15rem; }
-#lock form { display: flex; gap: 8px; }
-#lock form[hidden] { display: none; }
-#lock input { width: 9em; text-align: center; letter-spacing: .3em; }
-#lock .lock-msg { min-height: 1.2em; color: var(--neg); margin: 0; }
+#lock img { border-radius: 16px; }
+#lock h2 { margin: 4px 0 0; font-size: 1.1rem; }
+#lock .dots { display: flex; gap: 14px; margin: 6px 0; }
+#lock .dots span { width: 13px; height: 13px; border-radius: 50%; border: 1.5px solid var(--text); }
+#lock .dots span.on { background: var(--text); }
+#lock .dots.shake { animation: shake .35s; }
+@keyframes shake { 25% { transform: translateX(-8px); } 75% { transform: translateX(8px); } }
+#lock .lock-msg { min-height: 1.3em; color: var(--muted); margin: 0; font-size: .9rem; }
+.keypad { display: grid; grid-template-columns: repeat(3, 76px); gap: 14px 22px; margin-top: 8px; }
+.keypad .key { width: 76px; height: 76px; border-radius: 50%; border: 0; background: var(--soft); color: var(--text); font-size: 1.7rem; font-weight: 500; display: flex; align-items: center; justify-content: center; padding: 0; min-height: 0; }
+.keypad .key:active { background: var(--line); }
+.keypad .key.del, .keypad .key.bio, .keypad .key.blank { background: none; font-size: 1.4rem; }
 body.locked > header, body.locked > main, body.locked > nav, body.locked > #fab,
 body.covered > header, body.covered > main, body.covered > nav, body.covered > #fab { visibility: hidden; }
+/* Interruptor tipo iOS */
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-weight: 600; margin: 6px 0; }
+input.switch { appearance: none; -webkit-appearance: none; flex: none; width: 51px; height: 31px; border-radius: 16px; background: var(--line); position: relative; cursor: pointer; transition: background .2s; margin: 0; border: 0; padding: 0; min-height: 0; }
+input.switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,.25); transition: transform .2s; }
+input.switch:checked { background: #34c759; }
+input.switch:checked::after { transform: translateX(20px); }
+input.pin { letter-spacing: .4em; text-align: center; font-size: 1.2rem; }
+/* Bienvenida */
+.welcome { position: fixed; inset: 0; z-index: 900; background: var(--bg); display: flex; flex-direction: column; padding: calc(16px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom)); }
+.welcome .skip { align-self: flex-end; min-height: 1.5em; }
+.welcome-body { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; max-width: 460px; margin: 0 auto; }
+.welcome-icon { font-size: 4rem; margin-bottom: 12px; }
+.welcome-body h2 { font-size: 1.5rem; margin: 0 0 10px; }
+.welcome-body p { color: var(--muted); font-size: 1.05rem; line-height: 1.5; text-align: center; }
+.welcome-dots { display: flex; gap: 8px; justify-content: center; margin: 12px 0 18px; }
+.welcome-dots span { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+.welcome-dots span.on { background: var(--text); width: 22px; border-radius: 4px; }
+.welcome-actions { display: grid; gap: 10px; max-width: 460px; width: 100%; margin: 0 auto; }
+.legal h2 { font-size: 1rem; margin: 1.2em 0 .3em; }
+.legal p, .legal li { font-size: .92rem; }
 /* Compartir */
 .share-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
 .share-grid a, .share-grid button { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 4px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--text); text-decoration: none; font-size: .75rem; font-weight: 500; }
