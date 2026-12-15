@@ -1,7 +1,7 @@
 // Service worker: guarda los archivos de la app para que funcione sin conexión.
 // No toca datos: los movimientos viven en IndexedDB, no en la caché.
 // Cambia VERSION en cada actualización para que el móvil descargue la nueva versión.
-const VERSION = 'v8';
+const VERSION = 'v9';
 // El OCR (unos 6 MB) va en una caché aparte que no se borra al actualizar la app:
 // se guarda la primera vez que se usa o al pulsar "Preparar lectura de tiques" en Ajustes.
 const OCR_CACHE = 'ocr-v1';
@@ -35,8 +35,10 @@ self.addEventListener('fetch', (e) => {
     }));
     return;
   }
-  // Navegación (abrir la app): siempre index.html de la caché, aunque la URL lleve ?parámetros.
-  if (e.request.mode === 'navigate') {
+  // Navegación a la app (raíz o index.html, con o sin ?parámetros): index.html de la caché.
+  // Otras páginas (p. ej. privacy.html) se sirven tal cual; antes se devolvía siempre la app y el enlace "no funcionaba".
+  const scope = new URL(self.registration.scope).pathname;
+  if (e.request.mode === 'navigate' && (url.pathname === scope || url.pathname === scope + 'index.html')) {
     e.respondWith(caches.match('./index.html').then((hit) => hit || fetch(e.request)));
     return;
   }

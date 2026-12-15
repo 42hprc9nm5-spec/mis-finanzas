@@ -9,7 +9,7 @@ import { parseExpenseText } from './voice.js';
 import { parseReceiptText } from './receipt.js';
 import { simulatePayoff, defaultNeed } from './plan.js';
 import { encryptJSON, decryptJSON } from './crypto.js';
-import { getLock, biometricAvailable, enableLock, disableLock, setDelay, verifyBiometric, verifyPin, showLock, watchVisibility } from './lock.js';
+import { loadLockConfig, lockEnabled, lockInfo, biometricAvailable, enableLock, disableLock, setDelay, confirmIdentity, showLock, watchVisibility, PIN_LEN } from './lock.js';
 
 // ---------------------------------------------------------------- estado
 
@@ -1921,11 +1921,13 @@ function isDescending(items) {
 
 // ---------------------------------------------------------------- Copia en iCloud
 
-const BACKUP_PASS_KEY = 'copiaClave';
-const getBackupPass = () => { try { return localStorage.getItem(BACKUP_PASS_KEY) || ''; } catch { return ''; } };
+// La contraseña recordada va en 'meta' (cifrada si el bloqueo está activado) y nunca dentro de la copia.
+const getBackupPass = () => state.meta.backupPass || '';
 
 async function makeBackupFile(password) {
-  const text = await encryptJSON(await db.exportAll(), password);
+  const data = await db.exportAll();
+  data.meta = data.meta.filter((m) => m.id !== 'backupPass');
+  const text = await encryptJSON(data, password);
   const name = `finanzas-${todayISO()}.backup`;
   return new File([text], name, { type: 'application/octet-stream' });
 }
@@ -1974,7 +1976,7 @@ function backupCard() {
     h('p', { class: 'muted' }, `Última copia: ${last}. La copia va cifrada con tu contraseña y se guarda en iCloud Drive desde la hoja de compartir del iPhone ("Guardar en Archivos" → iCloud Drive). Así la recuperas si cambias de móvil o borras Safari. Ni Apple ni nadie puede leerla sin la contraseña, tampoco tú si la olvidas: apúntala en un sitio seguro.`),
     remembered ? h('div', {}, quickBackupButton(),
       h('p', { class: 'muted small' }, 'Usa la contraseña recordada en este iPhone. ',
-        h('button', { type: 'button', class: 'link', onclick: () => { localStorage.removeItem(BACKUP_PASS_KEY); flash('Contraseña olvidada en este iPhone.'); } }, 'Olvidar contraseña'))) : null,
+        h('button', { type: 'button', class: 'link', onclick: async () => { await db.remove('meta', 'backupPass'); delete state.meta.backupPass; flash('Contraseña olvidada en este iPhone.'); } }, 'Olvidar contraseña'))) : null,
     h('details', { open: !remembered }, h('summary', {}, remembered ? 'Copia con otra contraseña' : 'Crear copia'),
       h('form', { class: 'grid2', onsubmit: async (e) => {
         e.preventDefault();
@@ -1984,7 +1986,7 @@ function backupCard() {
         const btn = e.target.querySelector('button[type=submit]');
         let file = e.target._ready;
         if (!file) { btn.textContent = 'Cifrando…'; file = await makeBackupFile(d.p1); }
-        if (e.target.remember.checked) localStorage.setItem(BACKUP_PASS_KEY, d.p1);
+        if (e.target.remember.checked) await setMeta('backupPass', d.p1);
         const r = await deliverBackup(file);
         if (r === 'retry') { e.target._ready = file; btn.textContent = 'Copia lista: toca para guardarla en iCloud'; return; }
         e.target._ready = null; btn.textContent = 'Crear copia';
@@ -1994,7 +1996,7 @@ function backupCard() {
       field('Repite la contraseña', h('input', { type: 'password', name: 'p2', autocomplete: 'new-password', required: true })),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'remember' }), 'Recordarla en este iPhone para hacer copias con un toque'),
       h('button', { type: 'submit' }, 'Crear copia')),
-      h('p', { class: 'muted small' }, 'Si la recuerdas, queda guardada en este iPhone sin cifrar: quien abra la app en tu móvil podría hacer copias, pero la copia que está en iCloud sigue protegida. Activa el bloqueo con Face ID para cerrar ese hueco.')),
+      h('p', { class: 'muted small' }, 'Si la recuerdas, se guarda en este iPhone junto a tus datos (cifrada si tienes activado el bloqueo con Face ID) y nunca dentro de la copia.')),
     h('details', {}, h('summary', {}, 'Restaurar una copia'),
       h('form', { class: 'grid2', onsubmit: async (e) => {
         e.preventDefault();
@@ -2014,55 +2016,135 @@ function backupCard() {
       h('button', { type: 'submit', class: 'danger' }, 'Restaurar'))));
 }
 
-// ---------------------------------------------------------------- Seguridad (Face ID)
+// ---------------------------------------------------------------- Seguridad (Face ID + cifrado)
+
+function toggle(on, label, onchange) {
+  return h('label', { class: 'switch-row' }, h('span', {}, label),
+    h('input', { type: 'checkbox', role: 'switch', class: 'switch', checked: on, 'aria-checked': String(on), onchange }));
+}
 
 function securityCard() {
-  const cfg = getLock();
-  const body = h('div', {});
-  const c = card(h('h2', {}, 'Bloqueo con Face ID'), body);
-  if (cfg) {
-    let confirmOff = false;
-    body.append(
-      h('p', {}, cfg.credId ? '✓ Activado con Face ID / Touch ID y código de respaldo.' : '✓ Activado con código (este dispositivo no ofrece Face ID a la web).'),
-      field('Bloquear al salir de la app', h('select', { onchange: (e) => { setDelay(Number(e.target.value)); flash('Guardado.'); } },
-        [[0, 'Al momento'], [1, 'Tras 1 minuto'], [5, 'Tras 5 minutos'], [15, 'Tras 15 minutos']].map(([v, l]) => h('option', { value: v, selected: (cfg.delayMin ?? 1) === v }, l)))),
-      h('form', { class: 'row', onsubmit: async (e) => {
-        e.preventDefault();
-        const pin = e.target.pin.value;
-        if (!confirmOff) { confirmOff = true; e.target.querySelector('button').textContent = 'Pulsa otra vez para desactivar'; return; }
-        try {
-          let ok = false;
-          if (pin) ok = await verifyPin(pin);
-          else if (cfg.credId) ok = await verifyBiometric();
-          if (!ok) { confirmOff = false; e.target.querySelector('button').textContent = 'Desactivar'; return flash('No se ha podido verificar.', 'err'); }
-          disableLock();
-          flash('Bloqueo desactivado.');
-        } catch (err) { flash(err.message, 'err'); }
-      } },
-      h('input', { name: 'pin', type: 'password', inputmode: 'numeric', placeholder: cfg.credId ? 'Código o Face ID' : 'Código', 'aria-label': 'Código actual' }),
-      h('button', { type: 'submit', class: 'secondary' }, 'Desactivar')));
-    return c;
+  const info = lockInfo();
+  const on = !!info;
+  return card(h('h2', {}, 'Face ID y cifrado'),
+    toggle(on, 'Bloquear con Face ID y cifrar mis datos', (e) => { e.target.checked = on; if (on) openDisableLock(); else openEnableLock(); }),
+    on ? h('p', { class: 'small' }, info.bio ? '✓ Se abre con Face ID o con tu código de 6 cifras. Tus datos están cifrados en el iPhone.' : '✓ Se abre con tu código de 6 cifras (este iPhone no ofrece Face ID a la app). Tus datos están cifrados.')
+      : h('p', { class: 'muted small' }, 'Como en la app de tu banco: al abrir la app se pide Face ID y, si no te reconoce, tu código. Mientras está activado, todo lo que guardas se cifra con AES-256 y solo se puede leer tras desbloquear.'),
+    on ? field('Volver a pedirlo al salir de la app', h('select', { onchange: async (e) => { await setDelay(Number(e.target.value)); flash('Guardado.'); } },
+      [[0, 'Siempre, al momento'], [1, 'Tras 1 minuto fuera'], [5, 'Tras 5 minutos fuera'], [15, 'Tras 15 minutos fuera']].map(([v, l]) => h('option', { value: v, selected: info.delayMin === v }, l)))) : null,
+    on ? h('p', { class: 'muted small' }, 'Si olvidas el código y borras la llave de acceso de Face ID, los datos no se pueden recuperar salvo desde una copia de seguridad.') : null);
+}
+
+const pinInput = (name, label) => field(label, h('input', { name, type: 'password', inputmode: 'numeric', pattern: '[0-9]*', minlength: PIN_LEN, maxlength: PIN_LEN, required: true, autocomplete: 'off', class: 'pin' }));
+
+async function openEnableLock() {
+  const bio = await biometricAvailable();
+  const form = h('form', { class: 'grid2', onsubmit: async (e) => {
+    e.preventDefault();
+    const d = formData(form);
+    if (!new RegExp(`^\\d{${PIN_LEN}}$`).test(d.pin)) return sheetMsg(form, `El código debe tener ${PIN_LEN} cifras.`);
+    if (d.pin !== d.pin2) return sheetMsg(form, 'Los códigos no coinciden.');
+    if (/^(\d)\1+$/.test(d.pin) || '0123456789012'.includes(d.pin) || '9876543210987'.includes(d.pin)) return sheetMsg(form, 'Ese código es demasiado fácil de adivinar.');
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true; btn.textContent = bio ? 'Confirma con Face ID…' : 'Cifrando tus datos…';
+    try {
+      const kind = await enableLock(d.pin, { useBiometric: bio, delayMin: 1 });
+      closeSheet();
+      await load();
+      flash(kind ? 'Activado: la app se abrirá con Face ID y tus datos están cifrados.' : 'Activado con código: tus datos están cifrados.');
+    } catch (err) {
+      btn.disabled = false; btn.textContent = 'Activar';
+      sheetMsg(form, err.name === 'NotAllowedError' ? 'Has cancelado Face ID. Vuelve a intentarlo.' : `No se ha podido activar: ${err.message}`);
+    }
+  } },
+  h('p', { class: 'muted' }, `Elige un código de ${PIN_LEN} cifras. Lo usarás si Face ID no te reconoce. ${bio ? 'Después el iPhone te pedirá Face ID para crear la llave de acceso de la app.' : 'Este navegador no ofrece Face ID: se usará solo el código.'}`),
+  pinInput('pin', 'Nuevo código'), pinInput('pin2', 'Repite el código'),
+  h('p', { class: 'msg span2' }),
+  h('button', { type: 'submit' }, 'Activar'));
+  openSheet('Activar Face ID y cifrado', form);
+}
+
+function openDisableLock() {
+  const info = lockInfo();
+  const done = async () => {
+    await disableLock();
+    closeSheet();
+    await load();
+    flash('Desactivado: la app ya no pide Face ID y los datos se guardan sin cifrar.');
+  };
+  const form = h('form', { class: 'grid2', onsubmit: async (e) => {
+    e.preventDefault();
+    try { if (await confirmIdentity(form.pin.value)) return done(); sheetMsg(form, 'Código incorrecto.'); }
+    catch (err) { sheetMsg(form, err.message); }
+  } },
+  h('p', { class: 'muted' }, 'Confirma que eres tú. Tus datos se descifrarán y quedarán guardados sin cifrar en este iPhone.'),
+  info?.bio ? h('button', { type: 'button', class: 'wide', onclick: async () => {
+    try { if (await confirmIdentity('')) return done(); } catch (err) { if (err.name !== 'NotAllowedError') sheetMsg(form, err.message); }
+  } }, 'Confirmar con Face ID') : null,
+  pinInput('pin', 'O escribe tu código'),
+  h('p', { class: 'msg span2' }),
+  h('button', { type: 'submit', class: 'danger' }, 'Desactivar'));
+  openSheet('Desactivar Face ID y cifrado', form);
+}
+
+// ---------------------------------------------------------------- Bienvenida
+
+const WELCOME = [
+  ['👋', 'Bienvenido a Mis finanzas', 'Gastos, ingresos, préstamos, hipoteca, inversiones y patrimonio en un solo sitio, con gráficos claros y un plan para salir de deudas.'],
+  ['🔒', 'Tus datos, solo en tu iPhone', 'Sin servidores, sin cuentas, sin anuncios y sin rastreo. Nadie más que tú ve tus movimientos, y puedes cifrarlos con Face ID.'],
+  ['🏦', 'Trae los movimientos de tu banco', 'Descarga el extracto en Excel, CSV, Norma 43 u OFX desde la web de tu banco e impórtalo: la app reconoce las columnas sola. También puedes añadir gastos a mano, por voz o con la foto del tique.'],
+  ['🛡️', 'Protégela como la app de tu banco', 'Actívalo ahora o cuando quieras en Ajustes: Face ID al abrir, código de respaldo y datos cifrados.'],
+];
+
+function showWelcome() {
+  let i = 0;
+  const el = h('div', { class: 'welcome', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Bienvenida' });
+  const finish = async (thenLock) => {
+    el.remove();
+    document.body.classList.remove('sheet-open');
+    await setMeta('onboarded', new Date().toISOString());
+    if (thenLock) { go('ajustes'); openEnableLock(); }
+  };
+  const paint = () => {
+    const [icon, title, text] = WELCOME[i];
+    const last = i === WELCOME.length - 1;
+    el.replaceChildren(
+      h('button', { type: 'button', class: 'link skip', onclick: () => finish(false) }, last ? '' : 'Saltar'),
+      h('div', { class: 'welcome-body' },
+        h('div', { class: 'welcome-icon', 'aria-hidden': 'true' }, icon),
+        h('h2', {}, title), h('p', {}, text)),
+      h('div', { class: 'welcome-dots', 'aria-hidden': 'true' }, WELCOME.map((_, k) => h('span', { class: k === i ? 'on' : '' }))),
+      last ? h('div', { class: 'welcome-actions' },
+        h('button', { type: 'button', class: 'wide', onclick: () => finish(true) }, 'Activar Face ID'),
+        h('button', { type: 'button', class: 'secondary wide', onclick: () => finish(false) }, 'Ahora no, empezar'))
+        : h('div', { class: 'welcome-actions' }, h('button', { type: 'button', class: 'wide', onclick: () => { i++; paint(); } }, 'Siguiente')));
+  };
+  // Deslizar con el dedo
+  let x0 = null;
+  el.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; }, { passive: true });
+  el.addEventListener('touchend', (e) => {
+    if (x0 === null) return;
+    const dx = e.changedTouches[0].clientX - x0; x0 = null;
+    if (dx < -50 && i < WELCOME.length - 1) { i++; paint(); } else if (dx > 50 && i > 0) { i--; paint(); }
+  });
+  paint();
+  document.body.append(el);
+  document.body.classList.add('sheet-open');
+}
+
+// ---------------------------------------------------------------- Política de privacidad (dentro de la app)
+
+async function openPrivacy() {
+  const body = openSheet('Política de privacidad', h('p', { class: 'muted' }, 'Cargando…'));
+  try {
+    const html = await (await fetch('privacy.html')).text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    doc.querySelectorAll('script, style, h1').forEach((n) => n.remove());
+    for (const a of doc.querySelectorAll('a')) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+    body.replaceChildren(h('div', { class: 'legal' }, ...[...doc.body.children].map((n) => document.importNode(n, true))));
+  } catch {
+    body.replaceChildren(h('p', {}, 'No se ha podido abrir. Resumen: la app no recoge, envía ni vende ningún dato; todo se guarda solo en tu iPhone.'));
   }
-  body.append(
-    h('p', { class: 'muted' }, 'Pide Face ID (o Touch ID) al abrir la app y al volver a ella, y tapa los importes en el selector de apps. El código de 4 a 8 cifras sirve si Face ID falla. Es un bloqueo de pantalla: los datos siguen en el móvil como ahora.'),
-    h('form', { class: 'grid2', onsubmit: async (e) => {
-      e.preventDefault();
-      const d = formData(e.target);
-      if (!/^\d{4,8}$/.test(d.pin)) return flash('El código debe tener de 4 a 8 cifras.', 'err');
-      if (d.pin !== d.pin2) return flash('Los códigos no coinciden.', 'err');
-      const bio = await biometricAvailable();
-      try {
-        await enableLock(d.pin, { useBiometric: bio, delayMin: 1 });
-        flash(bio ? 'Bloqueo activado. iOS guarda una "llave de acceso" de Mis finanzas en Contraseñas: no la borres o tendrás que usar el código.' : 'Bloqueo con código activado. Este navegador no ofrece Face ID a las webs.');
-      } catch (err) {
-        if (err.name === 'NotAllowedError') return flash('Has cancelado Face ID. Vuelve a intentarlo.', 'err');
-        flash(`No se ha podido activar Face ID (${err.message}).`, 'err');
-      }
-    } },
-    field('Código de respaldo', h('input', { name: 'pin', type: 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: 8, required: true, autocomplete: 'new-password' })),
-    field('Repite el código', h('input', { name: 'pin2', type: 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: 8, required: true, autocomplete: 'new-password' })),
-    h('button', { type: 'submit' }, 'Activar bloqueo')));
-  return c;
 }
 
 // ---------------------------------------------------------------- Compartir la app
@@ -2248,7 +2330,7 @@ function aboutCard() {
     h('p', { class: 'muted' }, 'Todos los datos se guardan solo en este navegador del móvil (IndexedDB). La app no tiene servidor ni envía datos a ningún sitio. ',
       'La lectura de tiques se hace en el propio iPhone. El dictado usa el reconocimiento de voz de Apple (el mismo que el micrófono del teclado). ',
       `Almacenamiento persistente: ${state.meta.persisted ? 'concedido' : 'no confirmado'}. `,
-      h('a', { href: 'privacy.html', target: '_blank', rel: 'noopener' }, 'Política de privacidad')));
+      h('button', { type: 'button', class: 'link', onclick: openPrivacy }, 'Política de privacidad')));
 }
 
 // Estado del modo sin conexión y descarga del lector de tiques.
@@ -2330,16 +2412,21 @@ async function start() {
   document.getElementById('theme').addEventListener('click', () => setTheme(isDark() ? 'light' : 'dark'));
   darkQuery?.addEventListener?.('change', applyTheme);
   try {
+    try { localStorage.removeItem('bloqueo'); } catch { /* bloqueo antiguo sin cifrado (v8): se sustituye */ }
+    await loadLockConfig();
+    if (lockEnabled()) await showLock();
+    watchVisibility();
     await load();
+    // La contraseña de copia recordada pasa de localStorage (v8) a 'meta', que se cifra con el bloqueo.
+    try { const old = localStorage.getItem('copiaClave'); if (old) { await setMeta('backupPass', old); localStorage.removeItem('copiaClave'); } } catch { /* sin almacenamiento */ }
     state.meta.persisted = await db.requestPersistence();
     goToLatestMonth();
-    watchVisibility();
-    if (getLock()) await showLock();
   } catch (err) {
     document.getElementById('main').textContent = `No se puede abrir el almacenamiento local: ${err.message}`;
     return;
   }
   render();
+  if (!state.meta.onboarded) showWelcome();
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
