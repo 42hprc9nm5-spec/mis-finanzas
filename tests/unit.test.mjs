@@ -201,3 +201,76 @@ test('plan de pensiones con saldo inicial: la rentabilidad no cuenta lo que ya t
   st = pensionStats(p, '2026-12-05');
   assert.equal(st.gain, 25000);
 });
+
+// ---------------------------------------------------------------- v7: voz, tiques e inversiones
+import { parseExpenseText, wordsToDigits } from '../js/voice.js';
+import { parseReceiptText, amountsIn } from '../js/receipt.js';
+import { investmentStats, parsePrice, parseUnits, assetClass } from '../js/wealth.js';
+
+test('wordsToDigits', () => {
+  assert.equal(wordsToDigits('veinticinco euros con cincuenta'), '25 euros con 50');
+  assert.equal(wordsToDigits('mil doscientos'), '1200');
+  assert.equal(wordsToDigits('treinta y cinco'), '35');
+  assert.equal(wordsToDigits('un cafe'), 'un cafe');
+});
+
+test('parseExpenseText', () => {
+  const T = '2026-12-15'; // martes
+  assert.deepEqual(parseExpenseText('25,50 euros en gasolina ayer', T), { amount: 2550, date: '2026-12-14', kind: 'gasto', description: 'Gasolina', dateSaid: true });
+  assert.equal(parseExpenseText('Gasté doce euros con cincuenta en el Mercadona', T).amount, 1250);
+  assert.equal(parseExpenseText('12 con 5 pan', T).amount, 1205);
+  assert.equal(parseExpenseText('café 2,5', T).amount, 250);
+  assert.equal(parseExpenseText('café 2,5', T).description, 'Café');
+  assert.equal(parseExpenseText('He pagado 40 en la farmacia el lunes', T).date, '2026-12-14');
+  assert.equal(parseExpenseText('cena 30 el martes', T).date, '2026-12-08'); // hoy es martes: el anterior
+  const n = parseExpenseText('Cobré 1.200 euros de nómina el 1', T);
+  assert.equal(n.kind, 'ingreso'); assert.equal(n.amount, 120000); assert.equal(n.date, '2026-12-01');
+  assert.equal(parseExpenseText('el 20 cine 9 euros', T).date, '2026-11-20'); // día 20 aún no ha llegado: mes anterior
+  assert.equal(parseExpenseText('cena el 3 de diciembre 23 euros', T).date, '2026-12-03');
+  assert.equal(parseExpenseText('taxi 15 € anteayer.', T).date, '2026-12-13');
+  assert.equal(parseExpenseText('regalo', T).amount, null);
+});
+
+test('parseReceiptText', () => {
+  const t = `MERCADONA, S.A.\nA-46103834\nC/ MAYOR 12, MADRID\n14/12/2026 19:32 OP: 123456\nFACTURA SIMPLIFICADA: 2345-011-123456\nLECHE 0,95\nSUBTOTAL 2,15\nTOTAL (€) 12,40\nTARJETA BANCARIA 12,40`;
+  const r = parseReceiptText(t, '2026-12-15');
+  assert.equal(r.total, 1240);
+  assert.equal(r.date, '2026-12-14');
+  assert.equal(r.vendor, 'Mercadona, S.A.');
+  assert.equal(r.nif, 'A46103834');
+  assert.equal(r.number, '2345-011-123456');
+  assert.deepEqual(r.confident, { total: true, date: true, vendor: true });
+  // O leída en vez de 0, total en la línea siguiente, fecha futura descartada
+  const r2 = parseReceiptText('Bar Pepe\n01/01/2030\n03-12-26\nTOTAL\n13,5O', '2026-12-15');
+  assert.equal(r2.total, 1350); assert.equal(r2.date, '2026-12-03');
+  // Sin palabra "total": mayor importe, marcado como dudoso
+  const r3 = parseReceiptText('xx 3,20\nyy 45,10', '2026-12-15');
+  assert.equal(r3.total, 4510); assert.equal(r3.confident.total, false); assert.equal(r3.date, null);
+  assert.deepEqual(amountsIn('1.234,56 y 7.50'), [123456, 750]);
+});
+
+test('investmentStats: coste medio, ventas y precio', () => {
+  const a = { type: 'fondo', ops: [
+    { date: '2026-01-10', kind: 'compra', units: 100, cents: 100000 },
+    { date: '2026-03-10', kind: 'compra', units: 50, cents: 60000 },
+    { date: '2026-06-01', kind: 'venta', units: 30, cents: 39000 },
+  ], prices: [{ date: '2026-12-01', pu: 135000 }] };
+  const s = investmentStats(a, '2026-12-15');
+  assert.equal(s.units, 120); assert.equal(s.cost, 128000); assert.equal(s.value, 162000);
+  assert.equal(s.gain, 34000); assert.equal(s.realized, 7000); assert.equal(s.priceFromOp, false);
+  const early = investmentStats(a, '2026-05-01'); // sin precio apuntado aún: precio de la última compra (12 €)
+  assert.equal(early.value, 180000); assert.equal(early.priceFromOp, true);
+  assert.equal(assetValue(a, '2026-12-15'), 162000);
+  assert.equal(assetClass(a), 'inversion'); assert.equal(assetClass({ type: 'vivienda' }), 'bien'); assert.equal(assetClass({ type: 'pension' }), 'pension');
+  assert.equal(investmentStats({ type: 'accion' }, '2026-01-01').value, 0);
+});
+
+test('parsePrice y parseUnits', () => {
+  assert.equal(parsePrice('12,3456'), 123456);
+  assert.equal(parsePrice('1.234,5'), 12345000);
+  assert.equal(parsePrice('12.5'), 125000);
+  assert.equal(parsePrice('abc'), null);
+  assert.equal(parseUnits('10,5'), 10.5);
+  assert.equal(parseUnits('0'), null);
+  assert.equal(parseUnits('1,1234567'), null);
+});

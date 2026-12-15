@@ -3,7 +3,9 @@ import { formatEUR, parseAmount, parseDate, todayISO, words, matchesPattern } fr
 import { readFile, detectHeader, guessMapping } from './parse.js';
 import { schedule, summary, pendingAt } from './loans.js';
 import { groupedColumns, stackedBar, lineChart, ring, donut, legend, setPrivacy } from './charts.js';
-import { DEFAULT_FAMILIES, guessFamilyKey, groupByFamily, ASSET_TYPES, pensionStats, assetValue, txDateRange, lastDayOfMonth } from './wealth.js';
+import { DEFAULT_FAMILIES, guessFamilyKey, groupByFamily, ASSET_TYPES, pensionStats, assetValue, txDateRange, lastDayOfMonth, isInvestment, assetClass, investmentStats, parsePrice, parseUnits } from './wealth.js';
+import { parseExpenseText } from './voice.js';
+import { parseReceiptText } from './receipt.js';
 import { simulatePayoff, defaultNeed } from './plan.js';
 import { encryptJSON, decryptJSON } from './crypto.js';
 
@@ -289,12 +291,14 @@ function matchesCategoryFilter(t, f) {
 // Patrimonio a una fecha: cuentas + bienes + planes de pensiones − deudas (todo en tu parte).
 function netWorth(dateISO) {
   const cash = state.accounts.reduce((s, a) => s + accountBalance(a), 0);
-  let props = 0, pensions = 0;
+  let props = 0, pensions = 0, invest = 0;
   for (const a of state.assets) {
-    if (a.type === 'pension') pensions += assetValue(a, dateISO); else props += assetValue(a, dateISO);
+    const v = assetValue(a, dateISO);
+    const k = assetClass(a);
+    if (k === 'pension') pensions += v; else if (k === 'inversion') invest += v; else props += v;
   }
   const debt = debtSplit(dateISO).total;
-  return { cash, props, pensions, debt, net: cash + props + pensions - debt };
+  return { cash, props, pensions, invest, debt, net: cash + props + pensions + invest - debt };
 }
 
 // Abre Movimientos con un filtro de categoría y el mismo periodo que se está viendo en el resumen.
@@ -382,7 +386,11 @@ function render() {
   }
   const views = { resumen: viewResumen, movimientos: viewMovimientos, patrimonio: viewPatrimonio, deudas: viewDeudas, plan: viewPlan, ajustes: viewAjustes };
   main.append(...[views[state.tab]()].flat(Infinity).filter((x) => x != null && x !== false));
-  for (const b of document.querySelectorAll('nav button')) b.classList.toggle('active', b.dataset.tab === state.tab);
+  for (const b of document.querySelectorAll('nav button')) {
+    b.classList.toggle('active', b.dataset.tab === state.tab);
+    if (b.dataset.tab === state.tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  }
+  document.getElementById('fab').hidden = state.tab === 'ajustes';
   window.scrollTo(0, scroll);
 }
 
@@ -423,9 +431,10 @@ function viewResumen() {
     h('div', { class: 'hero-amount money' }, eur(nw.net)),
     h('div', { class: 'hero-grid' },
       heroItem('💳', 'Cuentas', nw.cash),
+      heroItem('📈', 'Inversiones', nw.invest),
       heroItem('🏠', 'Bienes', nw.props),
       heroItem('🧓', 'Pensiones', nw.pensions),
-      heroItem('📉', 'Deudas', -nw.debt))));
+      h('div', { class: 'wide' }, h('small', {}, '📉 Deudas'), h('strong', { class: 'money' }, eur(-nw.debt))))));
 
   if (state.loans.length) {
     out.push(card(
@@ -625,7 +634,7 @@ function viewMovimientos() {
     : null;
   return [filters,
     list.length ? [items, more] : card(h('p', { class: 'muted' }, 'No hay movimientos con estos filtros.')),
-    card(h('details', {}, h('summary', {}, '➕ Añadir movimiento a mano'), manualTxForm()))];
+    card(h('h2', {}, 'Añadir movimiento'), quickAddButtons())];
 }
 
 function txItem(t) {
@@ -644,12 +653,16 @@ function txItem(t) {
   const del = h('button', { class: 'icon', title: 'Borrar', onclick: async () => {
     if (!confirmDel) { confirmDel = true; del.textContent = '¿Borrar?'; return; }
     await db.remove('transactions', t.id);
+    if (t.receiptId) await db.remove('receipts', t.receiptId);
     state.transactions = state.transactions.filter((x) => x.id !== t.id);
     render();
   } }, '×');
   li.append(
     h('div', { class: 'row' }, h('span', { class: 'date' }, t.date.split('-').reverse().join('/')), money(t.amount)),
-    h('div', { class: 'desc' }, t.description),
+    h('div', { class: 'desc' }, t.description,
+      t.receiptId ? h('button', { class: 'icon clip', type: 'button', title: 'Ver tique', 'aria-label': 'Ver foto del tique', onclick: () => showReceipt(t) }, '📎') : null,
+      t.source === 'voz' ? h('span', { class: 'tag', title: 'Añadido por voz' }, '🎤') : null),
+    t.note ? h('small', { class: 'muted' }, t.note) : '',
     h('div', { class: 'row' }, h('small', { class: 'muted' }, accById(t.accountId)?.name || ''), sel, del),
     ruleBox);
   return li;
@@ -684,28 +697,229 @@ function ruleQuickForm(t) {
   h('small', {}, `Crear regla: si contiene`), input, h('button', { type: 'submit' }, `→ ${catById(t.categoryId)?.name}`));
 }
 
-function manualTxForm() {
-  if (!state.accounts.length) return h('p', { class: 'muted' }, 'Crea primero una cuenta en Ajustes (puede ser "Efectivo").');
-  return h('form', { class: 'grid2', onsubmit: async (e) => {
+// ---------------------------------------------------------------- Añadir movimiento (a mano, voz, tique)
+
+// Hoja inferior (bottom sheet) sobre la pantalla actual. Solo hay una abierta a la vez.
+let sheetEl = null;
+function closeSheet() {
+  if (sheetEl) { sheetEl.remove(); sheetEl = null; document.body.classList.remove('sheet-open'); }
+  stopListening();
+}
+function openSheet(title, ...content) {
+  closeSheet();
+  const body = h('div', { class: 'sheet-body' }, ...content);
+  sheetEl = h('div', { class: 'sheet-backdrop', onclick: (e) => { if (e.target === sheetEl) closeSheet(); } },
+    h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+      h('div', { class: 'sheet-grip', 'aria-hidden': 'true' }),
+      h('div', { class: 'sheet-head' }, h('h2', {}, title), h('button', { class: 'icon close', type: 'button', 'aria-label': 'Cerrar', onclick: closeSheet }, '✕')),
+      body));
+  document.body.append(sheetEl);
+  document.body.classList.add('sheet-open');
+  return body;
+}
+
+function quickAddButtons() {
+  return h('div', { class: 'quick' },
+    h('button', { type: 'button', class: 'quick-btn', onclick: () => openManual() }, h('span', { class: 'qi' }, '✍️'), h('span', {}, 'A mano')),
+    h('button', { type: 'button', class: 'quick-btn', onclick: () => openVoice() }, h('span', { class: 'qi' }, '🎤'), h('span', {}, 'Por voz')),
+    h('button', { type: 'button', class: 'quick-btn', onclick: () => openReceipt() }, h('span', { class: 'qi' }, '📷'), h('span', {}, 'Foto de tique')));
+}
+
+function openQuickAdd() {
+  if (!state.accounts.length) {
+    openSheet('Añadir movimiento', h('p', {}, 'Primero crea una cuenta (puede ser "Efectivo" o "Tarjeta").'),
+      h('button', { class: 'wide', type: 'button', onclick: () => { closeSheet(); go('ajustes'); } }, 'Ir a Ajustes'));
+    return;
+  }
+  openSheet('Añadir movimiento', quickAddButtons(),
+    h('p', { class: 'muted small' }, 'Todo se procesa en tu iPhone: ni las fotos ni el audio se envían a ningún servicio de esta app.'));
+}
+
+function openManual(draft = {}) { openSheet('Nuevo movimiento', txReviewForm(draft)); }
+
+// Categoría sugerida: primero tus reglas; si ninguna encaja, la categoría que más has usado
+// en movimientos con la misma primera palabra significativa (aprende de lo que ya has clasificado).
+function suggestCategory(description) {
+  const byRule = resolveCategory({ description });
+  if (byRule) return byRule;
+  const key = words(description).split(' ').find((w) => w.length > 3 && !/^\d+$/.test(w));
+  if (!key) return null;
+  const count = new Map();
+  for (const t of state.transactions) {
+    if (!t.categoryId || !(' ' + words(t.description) + ' ').includes(' ' + key + ' ')) continue;
+    count.set(t.categoryId, (count.get(t.categoryId) || 0) + 1);
+  }
+  let best = null, n = 0;
+  for (const [id, c] of count) if (c > n && catById(id)) { best = id; n = c; }
+  if (best) return best;
+  // Por último, si el concepto contiene literalmente el nombre de una categoría ("cena restaurantes" -> Restaurantes).
+  const c = state.categories.find((x) => x.kind !== 'traspaso' && words(description).includes(words(x.name)));
+  return c ? c.id : null;
+}
+
+/**
+ * Formulario de revisión antes de guardar. draft: { date, description, amount (céntimos, positivo), kind, note,
+ *   unsure: { campo: true }, receipt: { dataUrl, text } }
+ */
+function txReviewForm(draft = {}) {
+  const unsure = draft.unsure || {};
+  const lastAcc = state.meta.lastAccountId && accById(state.meta.lastAccountId) ? state.meta.lastAccountId : state.accounts[0]?.id;
+  const catSel = categorySelect(draft.categoryId || (draft.description ? suggestCategory(draft.description) || '' : ''), null, { includeEmpty: 'Automática', name: 'categoryId' });
+  let catTouched = !!draft.categoryId;
+  catSel.addEventListener('change', () => { catTouched = true; });
+  const desc = h('input', { name: 'description', required: true, value: draft.description || '', placeholder: 'Mercadona, gasolina…', autocomplete: 'off',
+    oninput: (e) => { if (!catTouched) catSel.value = suggestCategory(e.target.value) || ''; } });
+  const mark = (k, el) => (unsure[k] ? h('div', { class: 'unsure' }, el, h('small', {}, 'Revisa este dato')) : el);
+  const kind = draft.kind || 'gasto';
+  const form = h('form', { class: 'grid2 review', onsubmit: async (e) => {
     e.preventDefault();
     const d = formData(e.target);
     const amount = parseAmount(d.amount);
     const date = parseDate(d.date);
-    if (amount === null || !date || !d.description.trim()) return flash('Revisa fecha, concepto e importe.', 'err');
+    if (amount === null || amount === 0 || !date || !d.description.trim()) return sheetMsg(form, 'Revisa fecha, concepto e importe.');
     const signed = d.sign === 'gasto' ? -Math.abs(amount) : Math.abs(amount);
     const t = { id: uid(), accountId: d.accountId, date, description: d.description.trim(), amount: signed,
-      categoryId: d.categoryId || resolveCategory({ description: d.description }), manualCategory: !!d.categoryId, hash: 'manual:' + uid(), seq: Date.now() };
+      categoryId: d.categoryId || suggestCategory(d.description) || null, manualCategory: !!d.categoryId, hash: 'manual:' + uid(), seq: Date.now() };
+    if (d.note && d.note.trim()) t.note = d.note.trim();
+    if (draft.source) t.source = draft.source;
+    if (draft.receipt) {
+      const r = { id: uid(), txId: t.id, dataUrl: draft.receipt.dataUrl, text: draft.receipt.text || '', createdAt: new Date().toISOString() };
+      await db.put('receipts', r);
+      t.receiptId = r.id;
+    }
     await db.put('transactions', t);
     state.transactions.push(t);
-    flash('Movimiento añadido.');
+    await setMeta('lastAccountId', d.accountId);
+    closeSheet();
+    flash(`${signed < 0 ? 'Gasto' : 'Ingreso'} de ${formatEUR(Math.abs(signed))} añadido${catById(t.categoryId) ? ` en ${catById(t.categoryId).name}` : ''}.`);
   } },
-  field('Cuenta', h('select', { name: 'accountId' }, state.accounts.map((a) => h('option', { value: a.id }, a.name)))),
-  field('Fecha', h('input', { type: 'date', name: 'date', value: todayISO(), required: true })),
-  field('Concepto', h('input', { name: 'description', required: true })),
-  field('Importe', h('input', { name: 'amount', inputmode: 'decimal', required: true, placeholder: '12,50' })),
-  field('Tipo', h('select', { name: 'sign' }, h('option', { value: 'gasto' }, 'Gasto'), h('option', { value: 'ingreso' }, 'Ingreso'))),
-  field('Categoría', categorySelect('', null, { includeEmpty: 'Automática', name: 'categoryId' })),
-  h('button', { type: 'submit' }, 'Añadir'));
+  h('div', { class: 'seg span2', role: 'radiogroup', 'aria-label': 'Tipo' },
+    ['gasto', 'ingreso'].map((k) => h('label', { class: 'segopt' }, h('input', { type: 'radio', name: 'sign', value: k, checked: kind === k }), h('span', {}, k === 'gasto' ? 'Gasto' : 'Ingreso')))),
+  h('label', { class: 'field span2' }, h('span', {}, 'Importe (€)'), mark('amount', h('input', { name: 'amount', inputmode: 'decimal', required: true, placeholder: '12,50', class: 'amount-input',
+    value: draft.amount != null ? fmtCents(Math.abs(draft.amount)) : '' }))),
+  field('Fecha', mark('date', h('input', { type: 'date', name: 'date', value: draft.date || todayISO(), required: true }))),
+  field('Concepto', mark('description', desc)),
+  field('Categoría', catSel),
+  field('Cuenta', h('select', { name: 'accountId' }, state.accounts.map((a) => h('option', { value: a.id, selected: a.id === lastAcc }, a.name)))),
+  field('Nota (opcional)', h('input', { name: 'note', value: draft.note || '', placeholder: 'NIF, nº de factura…' })),
+  draft.receipt ? h('details', { class: 'span2' }, h('summary', {}, 'Ver foto y texto leído'),
+    h('img', { class: 'receipt-img', src: draft.receipt.dataUrl, alt: 'Foto del tique' }),
+    draft.receipt.text ? h('pre', { class: 'ocrtext' }, draft.receipt.text) : null) : null,
+  h('div', { class: 'msg span2', role: 'alert' }),
+  h('button', { type: 'submit', class: 'span2 primary' }, 'Guardar'));
+  return form;
+}
+function sheetMsg(form, text) {
+  const m = form.querySelector('.msg');
+  m.textContent = text; m.className = 'msg span2 flash err';
+}
+
+// --- Voz. Usa el reconocimiento de voz del navegador si existe (en el iPhone lo hace Apple/Siri, puede requerir conexión
+// y fallar en la app instalada en la pantalla de inicio). Siempre queda el micrófono del teclado del iPhone, que funciona en cualquier campo.
+let recognition = null;
+function stopListening() { if (recognition) { try { recognition.abort(); } catch { /* ya parado */ } recognition = null; } }
+
+function openVoice() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const out = h('div', { class: 'voice-out' });
+  const status = h('p', { class: 'muted small center' }, SR ? 'Pulsa el micrófono y di, por ejemplo: «25 euros de gasolina ayer».' : '');
+  const text = h('textarea', { rows: 2, placeholder: 'Ej.: 12,50 en Mercadona · cobré 300 de la venta del sofá el lunes', 'aria-label': 'Frase' });
+  const interpret = () => {
+    const v = text.value.trim();
+    if (!v) return;
+    const p = parseExpenseText(v, todayISO());
+    out.replaceChildren(
+      h('p', { class: 'heard' }, '«', v, '»'),
+      txReviewForm({ amount: p.amount, date: p.date, kind: p.kind, description: p.description, source: 'voz',
+        unsure: { amount: p.amount == null, description: !p.description } }));
+  };
+  let mic = null;
+  if (SR) {
+    mic = h('button', { type: 'button', class: 'mic', 'aria-label': 'Dictar', onclick: () => {
+      if (recognition) { stopListening(); mic.classList.remove('on'); return; }
+      recognition = new SR();
+      recognition.lang = 'es-ES';
+      recognition.interimResults = true;
+      recognition.continuous = false;
+      recognition.maxAlternatives = 1;
+      let finalText = '';
+      recognition.onresult = (e) => {
+        let interim = '';
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          if (e.results[i].isFinal) finalText += e.results[i][0].transcript; else interim += e.results[i][0].transcript;
+        }
+        text.value = (finalText + interim).trim();
+      };
+      recognition.onerror = (e) => {
+        const why = { 'not-allowed': 'No hay permiso para el micrófono.', 'service-not-allowed': 'El dictado no está disponible aquí (activa Siri y Dictado en Ajustes del iPhone, o ábrela en Safari).',
+          network: 'El dictado del navegador necesita conexión.', 'no-speech': 'No te he oído.' }[e.error] || `Error de dictado (${e.error}).`;
+        status.textContent = `${why} Usa el micrófono del teclado: toca el cuadro de texto y pulsa 🎙️.`;
+      };
+      recognition.onend = () => { recognition = null; mic.classList.remove('on'); if (text.value.trim()) interpret(); };
+      try { recognition.start(); mic.classList.add('on'); status.textContent = 'Escuchando…'; }
+      catch (err) { recognition = null; status.textContent = `No se pudo iniciar el dictado: ${err.message}. Usa el micrófono del teclado.`; }
+    } }, h('svg', { viewBox: '0 0 24 24', width: 34, height: 34, 'aria-hidden': 'true' }));
+    mic.firstChild.innerHTML = '<path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>';
+  }
+  openSheet('Añadir por voz',
+    mic ? h('div', { class: 'center' }, mic) : null,
+    status,
+    field(SR ? 'O escribe / dicta con el teclado' : 'Toca el cuadro y pulsa el micrófono 🎙️ del teclado', text),
+    h('button', { type: 'button', class: 'wide secondary', onclick: interpret }, 'Interpretar'),
+    out);
+  if (!SR) setTimeout(() => text.focus(), 50);
+}
+
+// --- Foto de tique con OCR local.
+function openReceipt() {
+  const out = h('div', {});
+  const input = h('input', { type: 'file', accept: 'image/*', class: 'visually-hidden', id: 'receipt-file', onchange: async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    e.target.value = '';
+    const bar = h('div', {});
+    const label = h('p', { class: 'muted small center' }, 'Preparando…');
+    out.replaceChildren(h('div', { class: 'meter' }, bar), label);
+    try {
+      const ocr = await import('./ocr.js');
+      const [dataUrl, res] = await Promise.all([
+        ocr.thumbnail(file),
+        ocr.recognize(file, (m) => {
+          const names = { 'loading tesseract core': 'Cargando el lector', 'loading language traineddata': 'Cargando español', 'initializing api': 'Iniciando', 'recognizing text': 'Leyendo el tique' };
+          label.textContent = `${names[m.status] || m.status}…`;
+          if (typeof m.progress === 'number') bar.style.width = `${Math.round(m.progress * 100)}%`;
+        }),
+      ]);
+      const r = parseReceiptText(res.text, todayISO());
+      const low = res.confidence != null && res.confidence < 60;
+      const note = [r.nif && `NIF ${r.nif}`, r.number && `Nº ${r.number}`].filter(Boolean).join(' · ');
+      out.replaceChildren(
+        h('div', { class: `flash ${low || !r.confident.total || !r.confident.date ? 'warn' : ''}` },
+          low ? 'La foto se ha leído con poca seguridad. ' : '',
+          r.total == null ? 'No he encontrado el total: escríbelo tú. ' : 'Comprueba los datos marcados antes de guardar.'),
+        txReviewForm({ amount: r.total, date: r.date || todayISO(), description: r.vendor, kind: 'gasto', note, source: 'tique',
+          unsure: { amount: !r.confident.total || low, date: !r.confident.date, description: !r.confident.vendor },
+          receipt: { dataUrl, text: res.text } }));
+    } catch (err) {
+      out.replaceChildren(h('div', { class: 'flash err' }, `No se pudo leer la foto: ${err.message}. `,
+        navigator.onLine ? '' : 'Sin conexión: el lector se descarga la primera vez (Ajustes → Sin conexión). ',
+        h('button', { class: 'link', type: 'button', onclick: () => openManual({ source: 'tique' }) }, 'Añadir a mano')));
+    }
+  } });
+  openSheet('Foto de tique o factura',
+    h('label', { for: 'receipt-file', class: 'bigpick', role: 'button' }, h('span', { class: 'qi' }, '📷'), h('strong', {}, 'Hacer foto o elegir imagen'),
+      h('small', { class: 'muted' }, 'Tique entero, plano y con buena luz')),
+    input,
+    out,
+    h('p', { class: 'muted small' }, 'El texto se lee en tu iPhone, sin enviar la foto a nadie. La foto se guarda con el movimiento y va dentro de la copia cifrada, que puedes guardar en iCloud.'));
+}
+
+async function showReceipt(t) {
+  const r = t.receiptId ? await db.get('receipts', t.receiptId) : null;
+  if (!r) return flash('No se encuentra la foto de este movimiento.', 'err');
+  openSheet(t.description, h('img', { class: 'receipt-img', src: r.dataUrl, alt: 'Foto del tique' }),
+    t.note ? h('p', { class: 'small' }, t.note) : null,
+    r.text ? h('details', {}, h('summary', {}, 'Texto leído'), h('pre', { class: 'ocrtext' }, r.text)) : null);
 }
 
 async function applyRules(all) {
@@ -932,12 +1146,12 @@ function viewPatrimonio() {
   const today = todayISO();
   if (state.openAssetId) {
     const a = state.assets.find((x) => x.id === state.openAssetId);
-    if (a) return a.type === 'pension' ? pensionDetail(a, today) : propertyDetail(a, today);
+    if (a) return a.type === 'pension' ? pensionDetail(a, today) : isInvestment(a) ? investmentDetail(a, today) : propertyDetail(a, today);
     state.openAssetId = null;
   }
   const nw = netWorth(today);
   const out = [];
-  const assetsTotal = nw.cash + nw.props + nw.pensions;
+  const assetsTotal = nw.cash + nw.props + nw.pensions + nw.invest;
   out.push(h('section', { class: 'hero' },
     h('small', {}, 'Patrimonio neto'),
     h('div', { class: 'hero-amount money' }, eur(nw.net)),
@@ -946,19 +1160,24 @@ function viewPatrimonio() {
     h('h2', {}, 'Lo que tienes'),
     assetsTotal > 0 ? stackedBar([
       { label: 'Cuentas', value: nw.cash, color: '--s1' },
+      { label: 'Inversiones', value: nw.invest, color: '--c4' },
       { label: 'Bienes', value: nw.props, color: '--s3' },
       { label: 'Pensiones', value: nw.pensions, color: '--c5' },
     ], { fmt: eur }) : null,
     h('ul', { class: 'plain' },
       h('li', { class: 'row' }, h('span', {}, h('span', { class: 'sw', style: 'background:var(--s1)' }), '💳 Saldo en cuentas'), money(nw.cash)),
+      h('li', { class: 'row' }, h('span', {}, h('span', { class: 'sw', style: 'background:var(--c4)' }), '📈 Fondos y acciones'), money(nw.invest)),
       h('li', { class: 'row' }, h('span', {}, h('span', { class: 'sw', style: 'background:var(--s3)' }), '🏠 Propiedades y bienes'), money(nw.props)),
       h('li', { class: 'row' }, h('span', {}, h('span', { class: 'sw', style: 'background:var(--c5)' }), '🧓 Planes de pensiones'), money(nw.pensions)),
       h('li', { class: 'row' }, h('strong', {}, 'Total activos'), money(assetsTotal)),
       h('li', { class: 'row clickable', onclick: () => go('deudas') }, h('span', {}, '📉 Deudas (tu parte) ›'), money(-nw.debt)),
       h('li', { class: 'row total' }, h('strong', {}, 'Patrimonio neto'), money(nw.net, 'big')))));
 
+  // --- Fondos de inversión y acciones
+  out.push(investmentsCard(today, nw.invest));
+
   // --- Propiedades
-  const props = state.assets.filter((a) => a.type !== 'pension');
+  const props = state.assets.filter((a) => assetClass(a) === 'bien');
   out.push(card(
     h('div', { class: 'row' }, h('h2', {}, '🏠 Propiedades y bienes'), h('strong', { class: 'money' }, eur(nw.props))),
     props.length ? h('div', { class: 'assetlist' }, props.map((a) => {
@@ -994,7 +1213,154 @@ function viewPatrimonio() {
   return out;
 }
 
-const PROPERTY_TYPES = Object.entries(ASSET_TYPES).filter(([k]) => k !== 'pension');
+// ---------------------------------------------------------------- Fondos y acciones
+
+const fmtUnits = (n) => (state.hidden ? '****' : new Intl.NumberFormat('es-ES', { maximumFractionDigits: 6 }).format(n));
+const fmtPrice = (pu) => (state.hidden ? '**** €' : new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(pu / 10000));
+const fmtGainPct = (x) => (x == null ? '' : ` (${x >= 0 ? '+' : ''}${(x * 100).toFixed(1).replace('.', ',')} %)`);
+const openAsset = (id) => { state.openAssetId = id; render(); window.scrollTo(0, 0); };
+
+function investmentsCard(today, total) {
+  const list = state.assets.filter(isInvestment);
+  const stats = list.map((a) => ({ a, st: investmentStats(a, today) }));
+  const cost = stats.reduce((s, x) => s + x.st.cost, 0);
+  return card(
+    h('div', { class: 'row' }, h('h2', {}, '📈 Fondos y acciones'), h('strong', { class: 'money' }, eur(total))),
+    list.length ? h('p', { class: 'small' }, 'Rentabilidad latente: ', money(total - cost), h('span', { class: 'muted' }, fmtGainPct(cost > 0 ? (total - cost) / cost : null))) : null,
+    list.length ? h('div', { class: 'assetlist' }, stats.map(({ a, st }) =>
+      h('div', { class: 'loanitem', role: 'button', tabindex: '0', onclick: () => openAsset(a.id) },
+        h('div', { class: 'row' }, h('strong', {}, `${ASSET_TYPES[a.type].icon} ${a.name}`), money(st.value)),
+        h('div', { class: 'row muted' },
+          h('small', {}, `${fmtUnits(st.units)} ${a.type === 'fondo' ? 'part.' : 'acc.'}${st.pu != null ? ` × ${fmtPrice(st.pu)}` : ''}`),
+          h('small', { class: st.gain >= 0 ? 'pos' : 'neg' }, `${st.gain >= 0 ? '+' : ''}${eur(st.gain)}${fmtGainPct(st.gainPct)}`)),
+        st.priceDate && st.priceDate < shiftDays(today, -31) ? h('small', { class: 'warntext' }, `Precio del ${dmy(st.priceDate)}: actualízalo`) : null)))
+      : h('p', { class: 'muted' }, 'Apunta tus fondos de inversión, acciones o ETF con las compras y ventas. Actualiza el precio de vez en cuando (lo ves en la app de tu banco o bróker) y verás el valor y la rentabilidad.'),
+    h('details', {}, h('summary', {}, '➕ Añadir fondo o acción'), investmentForm()));
+}
+
+const dmy = (iso) => iso.split('-').reverse().join('/');
+function shiftDays(iso, n) { const d = new Date(`${iso}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+
+function investmentFields(a = {}) {
+  return [
+    field('Tipo', h('select', { name: 'type' },
+      h('option', { value: 'fondo', selected: a.type !== 'accion' }, '📈 Fondo de inversión'),
+      h('option', { value: 'accion', selected: a.type === 'accion' }, '📊 Acciones / ETF'))),
+    field('Nombre', h('input', { name: 'name', required: true, value: a.name || '', placeholder: 'Fondo indexado MSCI World, Iberdrola…' })),
+    field('ISIN o ticker (opcional)', h('input', { name: 'code', value: a.code || '', placeholder: 'IE00B03HCZ61 · IBE', autocapitalize: 'characters' })),
+    field('Entidad (opcional)', h('input', { name: 'broker', value: a.broker || '', placeholder: 'MyInvestor, ING…' })),
+  ];
+}
+
+function investmentForm() {
+  return h('form', { class: 'grid2', onsubmit: async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    if (!d.name.trim()) return flash('Ponle un nombre.', 'err');
+    const units = parseUnits(d.units); const cents = parseAmount(d.cents); const date = parseDate(d.date);
+    const a = { id: uid(), type: d.type === 'accion' ? 'accion' : 'fondo', name: d.name.trim(), code: (d.code || '').trim().toUpperCase(), broker: (d.broker || '').trim(), ops: [], prices: [] };
+    if (d.units || d.cents) {
+      if (!units || cents === null || cents <= 0 || !date) return flash('Revisa la primera compra: participaciones, importe y fecha.', 'err');
+      a.ops.push({ id: uid(), date, kind: 'compra', units, cents });
+    }
+    await db.put('assets', a);
+    state.assets.push(a);
+    state.openAssetId = a.id;
+    flash(a.ops.length ? 'Inversión añadida. Apunta el precio actual para ver la rentabilidad.' : 'Inversión creada. Añade tus compras.');
+  } },
+  investmentFields(),
+  h('p', { class: 'muted small span2' }, 'Primera compra (o lo que tienes hoy, si no recuerdas el detalle):'),
+  field('Participaciones / acciones', h('input', { name: 'units', inputmode: 'decimal', placeholder: '25,1234' })),
+  field('Importe pagado (€)', h('input', { name: 'cents', inputmode: 'decimal', placeholder: '3.000' })),
+  field('Fecha', h('input', { type: 'date', name: 'date', value: todayISO() })),
+  h('button', { type: 'submit' }, 'Añadir'));
+}
+
+function investmentDetail(a, today) {
+  const save = async () => { await db.put('assets', a); render(); };
+  const st = investmentStats(a, today);
+  const unitName = a.type === 'fondo' ? 'participaciones' : 'acciones';
+  const ops = [...(a.ops || [])].sort((x, y) => y.date.localeCompare(x.date));
+  const prices = [...(a.prices || [])].sort((x, y) => y.date.localeCompare(x.date));
+  // Evolución del valor de la posición con cada precio apuntado.
+  const points = [...new Set([...prices.map((p) => p.date), ...ops.map((o) => o.date)])].sort()
+    .map((d) => ({ label: dmy(d).slice(0, 5), value: investmentStats(a, d).value / 100 }));
+  return [
+    h('button', { class: 'link', onclick: () => { state.openAssetId = null; render(); } }, '← Volver'),
+    card(h('h2', {}, `${ASSET_TYPES[a.type].icon} ${a.name}`),
+      (a.code || a.broker) ? h('p', { class: 'muted small' }, [a.code, a.broker].filter(Boolean).join(' · ')) : null,
+      h('div', { class: 'bigvalue' }, h('small', { class: 'muted' }, 'Valor actual'), money(st.value, 'big')),
+      h('div', { class: 'kpis' },
+        h('div', {}, h('small', {}, 'Invertido'), money(st.cost)),
+        h('div', {}, h('small', {}, 'Rentabilidad'), money(st.gain), h('small', {}, fmtGainPct(st.gainPct)))),
+      h('div', { class: 'kpis' },
+        h('div', {}, h('small', {}, unitName[0].toUpperCase() + unitName.slice(1)), h('strong', {}, fmtUnits(st.units))),
+        h('div', {}, h('small', {}, st.priceDate ? `Precio (${dmy(st.priceDate)})` : 'Precio'), h('strong', {}, st.pu != null ? fmtPrice(st.pu) : '—')),
+        st.realized ? h('div', {}, h('small', {}, 'Ganancia ya vendida'), money(st.realized)) : null),
+      h('p', { class: 'muted small' }, st.priceFromOp
+        ? 'Sin precio apuntado después de la última operación: se usa el precio de esa operación. Apunta el precio actual abajo.'
+        : 'Coste a precio medio. Hacienda calcula la ganancia de las ventas por FIFO (primero en entrar, primero en salir), así que la cifra fiscal puede ser distinta.'),
+      points.length > 1 ? lineChart(points, { fmt: (v) => eur(Math.round(v * 100)), color: '--c4' }) : null),
+    card(h('h2', {}, 'Actualizar precio'),
+      h('form', { class: 'grid2', onsubmit: async (e) => {
+        e.preventDefault();
+        const d = formData(e.target);
+        const date = parseDate(d.date);
+        let pu = d.price ? parsePrice(d.price) : null;
+        if (pu == null && d.total) {
+          const cents = parseAmount(d.total);
+          const units = investmentStats(a, date || today).units;
+          if (cents != null && units > 0) pu = Math.round((cents * 100) / units);
+        }
+        if (pu == null || !date) return flash('Indica el precio por ' + (a.type === 'fondo' ? 'participación' : 'acción') + ' o el valor total, y la fecha.', 'err');
+        a.prices = (a.prices || []).filter((p) => p.date !== date).concat({ date, pu });
+        await save();
+        flash('Precio actualizado.');
+      } },
+      field(a.type === 'fondo' ? 'Valor liquidativo (€)' : 'Cotización (€)', h('input', { name: 'price', inputmode: 'decimal', placeholder: '12,3456' })),
+      field('…o valor total de tu posición (€)', h('input', { name: 'total', inputmode: 'decimal' })),
+      field('A fecha', h('input', { type: 'date', name: 'date', value: today, required: true })),
+      h('button', { type: 'submit' }, 'Guardar precio')),
+      prices.length ? h('details', {}, h('summary', {}, `Precios apuntados (${prices.length})`),
+        h('ul', { class: 'plain' }, prices.map((p) => h('li', { class: 'row' }, h('span', {}, dmy(p.date)), h('span', { class: 'money' }, fmtPrice(p.pu)),
+          h('button', { class: 'icon', title: 'Borrar', onclick: async () => { a.prices = a.prices.filter((x) => x !== p); await save(); } }, '×'))))) : null),
+    card(h('h2', {}, 'Añadir compra o venta'),
+      h('form', { class: 'grid2', onsubmit: async (e) => {
+        e.preventDefault();
+        const d = formData(e.target);
+        const units = parseUnits(d.units); const cents = parseAmount(d.cents); const date = parseDate(d.date);
+        if (!units || cents === null || cents <= 0 || !date) return flash(`Revisa ${unitName}, importe y fecha.`, 'err');
+        if (d.kind === 'venta' && units > investmentStats(a, date).units + 1e-6) return flash(`No tenías tantas ${unitName} en esa fecha.`, 'err');
+        a.ops = (a.ops || []).concat({ id: uid(), date, kind: d.kind === 'venta' ? 'venta' : 'compra', units, cents });
+        await save();
+        flash(d.kind === 'venta' ? 'Venta apuntada.' : 'Compra apuntada.');
+      } },
+      field('Operación', h('select', { name: 'kind' }, h('option', { value: 'compra' }, 'Compra / aportación'), h('option', { value: 'venta' }, 'Venta / reembolso'))),
+      field(unitName[0].toUpperCase() + unitName.slice(1), h('input', { name: 'units', inputmode: 'decimal', required: true })),
+      field('Importe total (€, con comisiones)', h('input', { name: 'cents', inputmode: 'decimal', required: true })),
+      field('Fecha', h('input', { type: 'date', name: 'date', value: today, required: true })),
+      h('button', { type: 'submit' }, 'Apuntar')),
+      h('p', { class: 'muted small' }, 'Si la compra sale de tu cuenta importada, pon ese movimiento en la categoría "Traspasos entre cuentas" para que no cuente como gasto.')),
+    card(h('h2', {}, `Operaciones (${ops.length})`),
+      ops.length ? h('ul', { class: 'plain' }, ops.map((o) => h('li', { class: 'row' },
+        h('span', {}, `${dmy(o.date)} · ${o.kind === 'venta' ? 'Venta' : 'Compra'} ${fmtUnits(o.units)}`),
+        h('span', { class: `money ${o.kind === 'venta' ? 'pos' : ''}` }, eur(o.cents)),
+        h('button', { class: 'icon', title: 'Borrar', onclick: async () => { a.ops = a.ops.filter((x) => x !== o); await save(); } }, '×'))))
+        : h('p', { class: 'muted' }, 'Aún no hay operaciones.')),
+    card(h('details', {}, h('summary', {}, 'Editar o borrar'),
+      h('form', { class: 'grid2', onsubmit: async (e) => {
+        e.preventDefault();
+        const d = formData(e.target);
+        if (!d.name.trim()) return flash('Ponle un nombre.', 'err');
+        Object.assign(a, { type: d.type === 'accion' ? 'accion' : 'fondo', name: d.name.trim(), code: (d.code || '').trim().toUpperCase(), broker: (d.broker || '').trim() });
+        await save();
+        flash('Guardado.');
+      } }, investmentFields(a), h('button', { type: 'submit' }, 'Guardar cambios')),
+      deleteAssetButton(a, 'Borrar inversión'))),
+  ];
+}
+
+const PROPERTY_TYPES = Object.entries(ASSET_TYPES).filter(([k]) => k !== 'pension' && !isInvestment({ type: k }));
 
 function assetFields(a = {}) {
   const last = [...(a.valuations || [])].sort((x, y) => y.date.localeCompare(x.date))[0];
@@ -1272,7 +1638,7 @@ function viewPlan() {
 // ---------------------------------------------------------------- Ajustes
 
 function viewAjustes() {
-  return [appearanceCard(), accountsCard(), importCard(), backupCard(), familiesCard(), categoriesCard(), rulesCard(), aboutCard()];
+  return [appearanceCard(), accountsCard(), importCard(), backupCard(), offlineCard(), familiesCard(), categoriesCard(), rulesCard(), aboutCard()];
 }
 
 function accountsCard() {
@@ -1694,7 +2060,35 @@ function rulesCard() {
 function aboutCard() {
   return card(h('h2', {}, 'Privacidad'),
     h('p', { class: 'muted' }, 'Todos los datos se guardan solo en este navegador del móvil (IndexedDB). La app no tiene servidor ni envía datos a ningún sitio. ',
+      'La lectura de tiques se hace en el propio iPhone. El dictado usa el reconocimiento de voz de Apple (el mismo que el micrófono del teclado). ',
       `Almacenamiento persistente: ${state.meta.persisted ? 'concedido' : 'no confirmado'}.`));
+}
+
+// Estado del modo sin conexión y descarga del lector de tiques.
+function offlineCard() {
+  const sw = 'serviceWorker' in navigator && navigator.serviceWorker.controller;
+  const status = h('p', { class: 'small' }, 'Comprobando…');
+  const btn = h('button', { type: 'button', class: 'secondary wide', hidden: true }, 'Preparar lectura de tiques sin conexión (≈6 MB)');
+  const check = async () => {
+    try {
+      const ocr = await import('./ocr.js');
+      const ok = await ocr.ocrCached();
+      status.replaceChildren(statusLine(!!sw, sw ? 'La app funciona sin conexión.' : 'El modo sin conexión se activa al abrir la app instalada desde la web (https).'),
+        statusLine(ok, ok ? 'Lector de tiques descargado: funciona sin conexión.' : 'Lector de tiques aún no descargado: se descarga la primera vez que lo uses o con este botón.'));
+      btn.hidden = ok;
+    } catch (err) { status.textContent = `No se pudo comprobar: ${err.message}`; }
+  };
+  btn.addEventListener('click', async () => {
+    btn.disabled = true; btn.textContent = 'Descargando…';
+    try {
+      const ocr = await import('./ocr.js');
+      await ocr.prefetchOCR((m) => { if (typeof m.progress === 'number') btn.textContent = `Descargando… ${Math.round(m.progress * 100)} %`; });
+      await check();
+    } catch (err) { btn.disabled = false; btn.textContent = 'Reintentar descarga'; status.append(h('span', { class: 'neg' }, ` Error: ${err.message}`)); }
+  });
+  check();
+  return card(h('h2', {}, 'Sin conexión'), status, btn,
+    h('p', { class: 'muted small' }, 'Todo funciona sin Internet: datos, importación, deudas, plan, inversiones y lectura de tiques. El dictado por voz del navegador puede necesitar conexión; el micrófono del teclado del iPhone funciona sin ella en los modelos recientes.'));
 }
 
 // ---------------------------------------------------------------- arranque
@@ -1714,7 +2108,7 @@ const isDark = () => state.theme === 'dark' || (state.theme === 'system' && !!da
 function applyTheme() {
   const root = document.documentElement;
   if (state.theme === 'system') delete root.dataset.theme; else root.dataset.theme = state.theme;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', isDark() ? '#0f1115' : '#f4f5f7');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', isDark() ? '#0d0d0f' : '#f5f5f2');
   const b = document.getElementById('theme');
   if (b) {
     b.textContent = isDark() ? '☀️' : '🌙';
@@ -1735,7 +2129,9 @@ function goToLatestMonth() {
 }
 
 async function start() {
-  for (const b of document.querySelectorAll('nav button')) b.addEventListener('click', () => go(b.dataset.tab));
+  for (const b of document.querySelectorAll('nav button')) b.addEventListener('click', () => { closeSheet(); go(b.dataset.tab); });
+  document.getElementById('fab').addEventListener('click', openQuickAdd);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
   document.getElementById('eye').addEventListener('click', () => {
     state.hidden = !state.hidden;
     try { localStorage.setItem('ocultarImportes', state.hidden ? '1' : '0'); } catch { /* sin almacenamiento */ }
@@ -1755,7 +2151,7 @@ async function start() {
     return;
   }
   render();
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 }
