@@ -274,3 +274,88 @@ test('parsePrice y parseUnits', () => {
   assert.equal(parseUnits('0'), null);
   assert.equal(parseUnits('1,1234567'), null);
 });
+
+// ---------------------------------------------------------------- importación inteligente
+import { analyzeTable, rowAmount, parseN43, parseOFX, parseQIF, parseCAMT, parseHTMLTable, parseXML2003, detectTextFormat } from '../js/smartimport.js';
+import { readXLS } from '../js/xls.js';
+import { readFileSync } from 'node:fs';
+
+const importRows = (rows) => {
+  const { headerRow, mapping: m, confidence } = analyzeTable(rows);
+  const items = rows.slice(headerRow + 1).map((r) => [parseDate(r[m.date], m.dateOrder), rowAmount(r, m), m.description >= 0 ? r[m.description] : ''])
+    .filter((x) => x[0] && x[1] !== null);
+  return { m, items, confidence, headerRow };
+};
+
+test('parseDate: formatos ampliados', () => {
+  assert.equal(parseDate('20260115'), '2026-01-15');
+  assert.equal(parseDate('20260115120000.000[-5:EST]'), '2026-01-15');
+  assert.equal(parseDate('15 ene 2026'), '2026-01-15');
+  assert.equal(parseDate('15 de enero de 2026'), '2026-01-15');
+  assert.equal(parseDate('Jan 15, 2026'), '2026-01-15');
+  assert.equal(parseDate('01/15/2026', 'mdy'), '2026-01-15');
+  assert.equal(parseDate('2026/01/15'), '2026-01-15');
+});
+
+test('importación: ING sintético conserva el mapeo de siempre', async () => {
+  const buf = readFileSync(new URL('./ing-sintetico.xls', import.meta.url));
+  const rows = await readXLS(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+  const { m, confidence, headerRow } = importRows(rows);
+  assert.equal(headerRow, 3);
+  assert.deepEqual([m.date, m.description, m.amount, m.balance, m.category, m.subcategory, m.invert], [0, 3, 5, 6, 1, 2, false]);
+  assert.equal(confidence, 'alta');
+});
+
+test('importación: CSV con títulos encima y columna Disponible', () => {
+  const r = importRows(parseCSV('Movimientos;;;\nTitular: X;;;\n\nF.Valor;Fecha;Concepto;Movimiento;Importe;Divisa;Disponible\n15/01/2026;15/01/2026;Mercadona;Tarjeta;-45,30;EUR;1.954,70\n14/01/2026;14/01/2026;Nomina;Transf;2.000,00;EUR;2.000,00\n'));
+  assert.equal(r.m.balance, 6);
+  assert.deepEqual(r.items[0], ['2026-01-15', -4530, 'Mercadona']);
+});
+
+test('importación: columnas Debe/Haber', () => {
+  const r = importRows(parseCSV('Fecha,Descripción,Debe,Haber,Saldo\n01/02/2026,Alquiler,800.00,,1200.00\n03/02/2026,Nómina,,2000.00,3200.00\n05/02/2026,Luz,60.50,,3139.50\n'));
+  assert.deepEqual(r.items.map((x) => x[1]), [-80000, 200000, -6050]);
+});
+
+test('importación: sin cabecera y fechas mes/día, deducido por el saldo', () => {
+  const r = importRows(parseCSV('01/15/2026,"AMAZON",-23.99,976.01\n01/16/2026,"PAYROLL",1500.00,2476.01\n01/17/2026,"STARBUCKS",-4.50,2471.51\n'));
+  assert.equal(r.headerRow, -1);
+  assert.equal(r.m.dateOrder, 'mdy');
+  assert.deepEqual(r.items.map((x) => x[1]), [-2399, 150000, -450]);
+});
+
+test('importación: gastos en positivo se invierten gracias al saldo', () => {
+  const r = importRows(parseCSV('Fecha;Concepto;Importe;Saldo\n01/04/2026;A;10,00;90,00\n02/04/2026;B;20,00;70,00\n03/04/2026;C;-100,00;170,00\n'));
+  assert.equal(r.m.invert, true);
+  assert.deepEqual(r.items.map((x) => x[1]), [-1000, -2000, 10000]);
+});
+
+test('importación: columna de signo D/C', () => {
+  const r = importRows(parseCSV('Date;Text;Amount;D/C\n2026-03-01;Gym;30,00;D\n2026-03-02;Salary;1500,00;C\n'));
+  assert.deepEqual(r.items.map((x) => x[1]), [-3000, 150000]);
+});
+
+test('importación: Norma 43', () => {
+  const n43 = ['11' + '0049' + '1234' + '0000123456' + '260101' + '260131' + '2' + '00000000100000' + '978' + '3' + 'TITULAR'.padEnd(26) + '   ',
+    '22' + '    ' + '1234' + '260105' + '260105' + '12' + '000' + '1' + '00000000004530' + '0000000000' + '000000000000' + 'MERCADONA'.padEnd(16),
+    '2301' + 'COMPRA TARJETA MERCADONA'.padEnd(38) + ''.padEnd(38),
+    '22' + '    ' + '1234' + '260110' + '260110' + '15' + '000' + '2' + '00000000200000' + '0000000000' + '000000000000' + 'NOMINA'.padEnd(16)].join('\r\n');
+  assert.equal(detectTextFormat(n43), 'n43');
+  const rows = parseN43(n43);
+  assert.deepEqual(rows.slice(1), [['2026-01-05', 'COMPRA TARJETA MERCADONA', '-45.30', '954.70'], ['2026-01-10', 'NOMINA', '2000.00', '2954.70']]);
+});
+
+test('importación: OFX, QIF, camt.053, HTML y Excel XML', () => {
+  const ofx = 'OFXHEADER:100\n<OFX><STMTTRN><DTPOSTED>20260105<TRNAMT>-45.30<NAME>MERCADONA</STMTTRN><STMTTRN><DTPOSTED>20260110<TRNAMT>2000.00<NAME>NOMINA</STMTTRN><LEDGERBAL><BALAMT>2954.70<DTASOF>20260131</LEDGERBAL></OFX>';
+  assert.equal(detectTextFormat(ofx), 'ofx');
+  assert.deepEqual(parseOFX(ofx).slice(1), [['2026-01-05', 'MERCADONA', '-45.30', '954.70'], ['2026-01-10', 'NOMINA', '2000.00', '2954.70']]);
+  const qif = "!Type:Bank\nD01/15'26\nT-23.99\nPAMAZON\n^\nD01/16'26\nT1,500.00\nPPAYROLL\n^\n";
+  assert.deepEqual(importRows(parseQIF(qif)).items, [['2026-01-15', -2399, 'AMAZON'], ['2026-01-16', 150000, 'PAYROLL']]);
+  const camt = '<Document><BkToCstmrStmt><Stmt><Ntry><Amt Ccy="EUR">45.30</Amt><CdtDbtInd>DBIT</CdtDbtInd><BookgDt><Dt>2026-01-05</Dt></BookgDt><NtryDtls><TxDtls><RltdPties><Cdtr><Nm>MERCADONA</Nm></Cdtr></RltdPties></TxDtls></NtryDtls></Ntry></Stmt></BkToCstmrStmt></Document>';
+  assert.deepEqual(parseCAMT(camt).slice(1), [['2026-01-05', 'MERCADONA', '-45.30', '']]);
+  const html = '<table><tr><th>Fecha</th><th>Concepto</th><th>Importe</th></tr><tr><td>05/01/2026</td><td>A &amp; B</td><td>-45,30</td></tr></table>';
+  assert.deepEqual(importRows(parseHTMLTable(html)).items, [['2026-01-05', -4530, 'A & B']]);
+  const xml = '<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table><Row><Cell><Data ss:Type="String">Fecha</Data></Cell><Cell><Data ss:Type="String">Concepto</Data></Cell><Cell><Data ss:Type="String">Importe</Data></Cell></Row><Row><Cell><Data ss:Type="DateTime">2026-01-05T00:00:00</Data></Cell><Cell><Data ss:Type="String">Luz</Data></Cell><Cell><Data ss:Type="Number">-50.5</Data></Cell></Row></Table></Worksheet></Workbook>';
+  assert.equal(detectTextFormat(xml), 'xml2003');
+  assert.deepEqual(importRows(parseXML2003(xml)).items, [['2026-01-05', -5050, 'Luz']]);
+});

@@ -59,8 +59,16 @@ function validISO(y, m, d) {
 }
 
 // Convierte fechas de extractos a 'YYYY-MM-DD'. Acepta dd/mm/aaaa, dd-mm-aaaa, dd.mm.aa,
-// aaaa-mm-dd y números de serie de Excel.
-export function parseDate(value) {
+// aaaa-mm-dd, aaaammdd, "15 ene 2026", "15 de enero de 2026", "Jan 15, 2026" y números de serie de Excel.
+// order: 'dmy' (España, por defecto) o 'mdy' (formato de EE. UU.) para las fechas con barras ambiguas.
+const MONTHS = {
+  ene: 1, enero: 1, jan: 1, january: 1, feb: 2, febrero: 2, february: 2, mar: 3, marzo: 3, march: 3,
+  abr: 4, abril: 4, apr: 4, april: 4, may: 5, mayo: 5, jun: 6, junio: 6, june: 6, jul: 7, julio: 7, july: 7,
+  ago: 8, agosto: 8, aug: 8, august: 8, sep: 9, sept: 9, septiembre: 9, setiembre: 9, september: 9,
+  oct: 10, octubre: 10, october: 10, nov: 11, noviembre: 11, november: 11, dic: 12, diciembre: 12, dec: 12, december: 12,
+};
+const fullYear = (y) => (y.length === 2 ? 2000 + Number(y) : Number(y));
+export function parseDate(value, order = 'dmy') {
   if (value == null || value === '') return null;
   if (typeof value === 'number') {
     if (value < 1 || value > 2958465) return null;
@@ -69,14 +77,20 @@ export function parseDate(value) {
   }
   if (value instanceof Date) return value.toISOString().slice(0, 10);
   const s = String(value).trim();
-  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)/);
   if (m) return validISO(+m[1], +m[2], +m[3]);
-  m = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})\b/);
+  m = s.match(/^((?:19|20)\d{2})(\d{2})(\d{2})(?:\d{6})?(?:\.\d+)?(?:\[.*\])?$/); // aaaammdd (OFX)
+  if (m) return validISO(+m[1], +m[2], +m[3]);
+  m = s.match(/^(\d{1,2})[/.'-](\d{1,2})[/.'-](\d{2}|\d{4})(?!\d)/);
   if (m) {
-    let y = +m[3];
-    if (m[3].length === 2) y += 2000;
-    return validISO(y, +m[2], +m[1]);
+    const y = fullYear(m[3]);
+    return order === 'mdy' ? validISO(y, +m[1], +m[2]) : validISO(y, +m[2], +m[1]);
   }
+  const n = normalize(s).replace(/,/g, ' ').replace(/\bde\b/g, ' ').replace(/[-/.]/g, ' ').replace(/\s+/g, ' ');
+  m = n.match(/^(\d{1,2}) ([a-z]+) (\d{2}|\d{4})\b/);
+  if (m && MONTHS[m[2]]) return validISO(fullYear(m[3]), MONTHS[m[2]], +m[1]);
+  m = n.match(/^([a-z]+) (\d{1,2}) (\d{4})\b/);
+  if (m && MONTHS[m[1]]) return validISO(+m[3], MONTHS[m[1]], +m[2]);
   if (/^\d+(\.\d+)?$/.test(s)) return parseDate(Number(s));
   return null;
 }

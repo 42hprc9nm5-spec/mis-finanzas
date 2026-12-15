@@ -3,8 +3,12 @@
 
 import { normalize } from './money.js';
 import { readXLS } from './xls.js';
+import { detectTextFormat, parseTextFormat } from './smartimport.js';
 
 export function decodeText(buffer) {
+  const b = new Uint8Array(buffer.slice ? buffer.slice(0, 2) : buffer);
+  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(buffer).replace(/^\uFEFF/, '');
+  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(buffer).replace(/^\uFEFF/, '');
   const utf8 = new TextDecoder('utf-8').decode(buffer);
   if (!utf8.includes('�')) return utf8.replace(/^﻿/, '');
   return new TextDecoder('windows-1252').decode(buffer);
@@ -13,7 +17,7 @@ export function decodeText(buffer) {
 // CSV con detección de separador (; , o tabulador) y comillas.
 export function parseCSV(text) {
   const firstLines = text.split(/\r?\n/).slice(0, 10).join('\n');
-  const counts = { ';': 0, ',': 0, '\t': 0 };
+  const counts = { ';': 0, ',': 0, '\t': 0, '|': 0 };
   for (const ch of firstLines) if (ch in counts) counts[ch]++;
   const sep = Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
   const rows = [];
@@ -149,13 +153,20 @@ export async function readXLSX(buffer) {
   return rows;
 }
 
+// Lee cualquier extracto y devuelve { rows, format }. El formato se reconoce por el contenido,
+// no por la extensión (hay bancos que llaman .xls a una página web o a un CSV).
 export async function readFile(file) {
   const buffer = await file.arrayBuffer();
   const isZip = buffer.byteLength > 4 && new DataView(buffer).getUint32(0, true) === 0x04034b50;
-  if (isZip) return readXLSX(buffer);
+  if (isZip) return { rows: await readXLSX(buffer), format: 'xlsx' };
   const isOle = buffer.byteLength > 8 && new DataView(buffer).getUint32(0, true) === 0xe011cfd0;
-  if (isOle) return readXLS(buffer);
-  return parseCSV(decodeText(buffer));
+  if (isOle) return { rows: await readXLS(buffer), format: 'xls' };
+  const isPdf = buffer.byteLength > 4 && new TextDecoder().decode(new Uint8Array(buffer, 0, 5)) === '%PDF-';
+  if (isPdf) throw new Error('es un PDF. Los PDF de extracto no traen los datos en tabla: descarga los movimientos en Excel, CSV, Norma 43 u OFX desde la web del banco.');
+  const text = decodeText(buffer);
+  const format = detectTextFormat(text);
+  const rows = parseTextFormat(text, format) || parseCSV(text);
+  return { rows: rows.map((r) => r.map((c) => (typeof c === 'string' ? c.trim() : c))), format };
 }
 
 // --- Detección de columnas ----------------------------------------------

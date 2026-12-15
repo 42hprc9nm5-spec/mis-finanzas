@@ -5,7 +5,7 @@ No tiene servidor: todo se guarda en IndexedDB del navegador del iPhone. Única 
 
 ## Qué hace
 - **Cuentas** con saldo; se actualiza solo si el extracto trae columna de saldo.
-- **Importar extractos**: Excel antiguo `.xls` (formato de ING), `.xlsx` y CSV. Detecta columnas, descarta duplicados exactos, avisa de posibles duplicados entre archivos distintos (mismo importe, ±3 días, concepto parecido) y comprueba que el saldo del extracto cuadra fila a fila. Cada cuenta tiene "Cuadrar con el banco".
+- **Importar extractos de cualquier banco** (`js/smartimport.js`): Excel `.xls`/`.xlsx`, CSV/TXT (`;` `,` tabulador `|`, UTF-8/Windows-1252/UTF-16), `.xls` que en realidad son HTML, Excel XML 2003, Norma 43 (cuaderno 43 AEB), OFX/QFX, QIF y camt.053. Reconoce el formato por el contenido, localiza la cabecera aunque haya títulos encima (o no haya cabecera), deduce fecha/concepto/importe/saldo por el contenido y lo confirma comprobando que el saldo cuadra; entiende columnas Debe/Haber, columna de signo D/C, gastos en positivo y fechas día/mes o mes/día. Lo corregido a mano se recuerda por formato. Los PDF no se admiten. Además descarta duplicados exactos, avisa de posibles duplicados entre archivos distintos (mismo importe, ±3 días, concepto parecido) y comprueba que el saldo del extracto cuadra fila a fila. Cada cuenta tiene "Cuadrar con el banco".
 - **Categorías**: usa las de ING si vienen en el extracto; además, reglas por palabras ("mercadona" → Supermercado). Prioridad: tus reglas > categoría del banco > reglas de ejemplo.
 - **Resumen**: ingresos, gastos agrupados en **familias** (donut + lista desplegable hasta cada categoría) y ahorro. Las familias se editan en Ajustes.
 - **Gastos prescindibles**: detalle por periodo (total, % de gastos e ingresos, por categoría). Qué es prescindible se marca por categoría.
@@ -20,6 +20,11 @@ No tiene servidor: todo se guarda en IndexedDB del navegador del iPhone. Única 
 - **Panel visual**: saldo, patrimonio, deuda desglosada en hipoteca y préstamos, tasa de ahorro, ingresos y gastos por mes.
 - **Plan**: equilibrio 50/30/20 con gastos necesarios/prescindibles, ratio de endeudamiento, colchón, dónde recortar y simulador de pago de deudas (avalancha y bola de nieve).
 - **Copia de seguridad cifrada** (AES-256-GCM, clave derivada con PBKDF2 600.000 iteraciones).
+
+- **Bloqueo con Face ID / Touch ID** (`js/lock.js`): WebAuthn con el autenticador del dispositivo más código de respaldo (PBKDF2). Es un bloqueo de pantalla, no cifra los datos locales. Tapa el contenido en el selector de apps.
+- **Copia en iCloud**: la copia cifrada se envía con la hoja de compartir de iOS a "Guardar en Archivos" → iCloud Drive; opcionalmente se recuerda la contraseña para copias de un toque.
+- **Recomendar la app**: hoja de compartir del sistema y enlaces directos a WhatsApp, Telegram, Mensajes, correo, X, Facebook y LinkedIn. `APP_URL` en `js/app.js` debe cambiar a la ficha de la App Store cuando exista.
+- `privacy.html`: política de privacidad (la pide la App Store).
 
 ## Limitaciones conocidas
 - El capital pendiente es una **estimación**: el banco puede calcular intereses por días y redondear distinto.
