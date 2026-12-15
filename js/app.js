@@ -1,6 +1,7 @@
 import * as db from './db.js';
 import { formatEUR, parseAmount, parseDate, todayISO, words, matchesPattern } from './money.js';
-import { readFile, detectHeader, guessMapping } from './parse.js';
+import { readFile } from './parse.js';
+import { analyzeTable, rowAmount, tableSignature, FORMAT_NAMES } from './smartimport.js';
 import { schedule, summary, pendingAt } from './loans.js';
 import { groupedColumns, stackedBar, lineChart, ring, donut, legend, setPrivacy } from './charts.js';
 import { DEFAULT_FAMILIES, guessFamilyKey, groupByFamily, ASSET_TYPES, pensionStats, assetValue, txDateRange, lastDayOfMonth, isInvestment, assetClass, investmentStats, parsePrice, parseUnits } from './wealth.js';
@@ -8,6 +9,7 @@ import { parseExpenseText } from './voice.js';
 import { parseReceiptText } from './receipt.js';
 import { simulatePayoff, defaultNeed } from './plan.js';
 import { encryptJSON, decryptJSON } from './crypto.js';
+import { getLock, biometricAvailable, enableLock, disableLock, setDelay, verifyBiometric, verifyPin, showLock, watchVisibility } from './lock.js';
 
 // ---------------------------------------------------------------- estado
 
@@ -420,7 +422,7 @@ function viewResumen() {
     out.push(h('div', { class: 'flash warn' },
       daysSince === null ? 'Aún no tienes copia de seguridad. Si borras Safari o pierdes el móvil, pierdes los datos. ' :
         `Última copia hace ${daysSince} días. `,
-      h('button', { class: 'link', onclick: () => go('ajustes') }, 'Hacer copia')));
+      getBackupPass() ? quickBackupButton('Copiar a iCloud') : h('button', { class: 'link', onclick: () => go('ajustes') }, 'Hacer copia')));
   }
 
   const split = debtSplit(today);
@@ -1638,7 +1640,7 @@ function viewPlan() {
 // ---------------------------------------------------------------- Ajustes
 
 function viewAjustes() {
-  return [appearanceCard(), accountsCard(), importCard(), backupCard(), offlineCard(), familiesCard(), categoriesCard(), rulesCard(), aboutCard()];
+  return [appearanceCard(), accountsCard(), importCard(), backupCard(), securityCard(), shareCard(), offlineCard(), familiesCard(), categoriesCard(), rulesCard(), aboutCard()];
 }
 
 function accountsCard() {
@@ -1699,44 +1701,91 @@ function reconcileForm(a) {
     out);
 }
 
+// Prepara el borrador de importación: analiza el archivo y, si ya se importó antes un extracto
+// con la misma estructura y el usuario corrigió columnas, reutiliza esos ajustes.
+function makeDraft(fileName, rows, format) {
+  const a = analyzeTable(rows);
+  const signature = tableSignature(rows, a.headerRow, a.width);
+  const profile = (state.meta.importProfiles || {})[signature];
+  const saved = profile && Object.keys(profile.mapping || {}).length ? profile : null;
+  const draft = { fileName, rows, format, headerRow: saved?.headerRow ?? a.headerRow, width: a.width, signature,
+    mapping: saved ? { ...a.mapping, ...saved.mapping } : a.mapping,
+    confidence: saved ? 'recordado' : a.confidence, notes: saved ? ['Ajustes recordados de la última vez que importaste este formato.'] : a.notes,
+    accountId: (profile?.accountId && accById(profile.accountId)) ? profile.accountId : (state.meta.lastImportAccount && accById(state.meta.lastImportAccount) ? state.meta.lastImportAccount : state.accounts[0].id),
+    edited: false };
+  return draft;
+}
+
+const CONF_LABEL = { alta: '✓ Detección automática fiable', media: '⚠︎ Detección automática: revisa las columnas', baja: '✗ No he podido detectar todo: elige las columnas', recordado: '✓ Formato conocido' };
+
 function importCard() {
   const draft = state.importDraft;
   if (!state.accounts.length) return card(h('h2', {}, 'Importar extracto'), h('p', { class: 'muted' }, 'Crea antes una cuenta.'));
   if (!draft) {
     return card(h('h2', {}, 'Importar extracto'),
-      h('p', { class: 'muted' }, 'Descarga los movimientos desde la web o app del banco (Excel .xls/.xlsx o CSV) y elígelos aquí. El archivo se lee en el móvil; no se envía a ningún sitio. Puedes importar periodos que se solapen: los repetidos se detectan.'),
-      h('input', { type: 'file', accept: '.csv,.xls,.xlsx,.txt,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', onchange: async (e) => {
+      h('p', { class: 'muted' }, 'Descarga los movimientos desde la web o app de tu banco y elígelos aquí. Sirve el formato de cualquier banco: Excel (.xls/.xlsx), CSV, Norma 43 (cuaderno 43), OFX, QIF o camt.053. Las columnas se detectan solas por su contenido y se comprueban con el saldo. El archivo se lee en el móvil; no se envía a ningún sitio. Puedes importar periodos que se solapen: los repetidos se detectan.'),
+      h('input', { type: 'file', onchange: async (e) => {
         const file = e.target.files[0];
         if (!file) return;
         try {
-          const rows = await readFile(file);
-          if (!rows.length) throw new Error('El archivo está vacío.');
-          const headerRow = detectHeader(rows);
-          state.importDraft = { fileName: file.name, rows, headerRow, mapping: guessMapping(rows[headerRow]), accountId: state.accounts[0].id, invert: false };
+          const { rows, format } = await readFile(file);
+          if (!rows.length) throw new Error('el archivo está vacío.');
+          state.importDraft = makeDraft(file.name, rows, format);
           render();
         } catch (err) { flash(`No he podido leer el archivo: ${err.message}`, 'err'); }
       } }));
   }
   const header = draft.rows[draft.headerRow] || [];
-  const colSelect = (key, optional) => h('select', { onchange: (e) => { draft.mapping[key] = Number(e.target.value); render(); } },
-    optional ? h('option', { value: -1 }, '— ninguna —') : null,
-    header.map((c, i) => h('option', { value: i, selected: draft.mapping[key] === i }, c ? String(c) : `Columna ${i + 1}`)));
+  const labels = Array.from({ length: draft.width }, (_, i) => (header[i] !== undefined && header[i] !== '' ? String(header[i]) : `Columna ${i + 1}`));
+  const setMap = (key, v) => { draft.mapping[key] = v; draft.edited = true; render(); };
+  const colSelect = (key, optional) => h('select', { onchange: (e) => setMap(key, Number(e.target.value)) },
+    optional ? h('option', { value: -1, selected: draft.mapping[key] < 0 }, '— ninguna —') : h('option', { value: -1, selected: draft.mapping[key] < 0, disabled: true }, 'Elige…'),
+    labels.map((c, i) => h('option', { value: i, selected: draft.mapping[key] === i }, c)));
+  const m = draft.mapping;
+  const split = m.amount < 0 && (m.debit >= 0 || m.credit >= 0);
   const parsed = buildImport(draft);
+  const colName = (i) => (i >= 0 ? `"${labels[i]}"` : '—');
+  const detected = [
+    `Formato: ${FORMAT_NAMES[draft.format] || draft.format}`,
+    `fecha ${colName(m.date)}${m.dateOrder === 'mdy' ? ' (mes/día)' : ''}`,
+    `concepto ${colName(m.description)}`,
+    split ? `cargos ${colName(m.debit)} y abonos ${colName(m.credit)}` : `importe ${colName(m.amount)}${m.invert ? ' (signo invertido)' : ''}`,
+    m.balance >= 0 ? `saldo ${colName(m.balance)}` : null,
+  ].filter(Boolean).join(' · ');
+  const good = draft.confidence === 'alta' || draft.confidence === 'recordado';
   return card(h('h2', {}, `Importar ${draft.fileName}`),
-    h('div', { class: 'grid2' },
-      field('Cuenta destino', h('select', { onchange: (e) => { draft.accountId = e.target.value; } },
-        state.accounts.map((a) => h('option', { value: a.id, selected: a.id === draft.accountId }, a.name)))),
-      field('Fila de cabecera', h('input', { type: 'number', min: 1, max: draft.rows.length, value: draft.headerRow + 1, onchange: (e) => {
-        draft.headerRow = Math.max(0, Math.min(draft.rows.length - 1, Number(e.target.value) - 1));
-        draft.mapping = guessMapping(draft.rows[draft.headerRow]); render();
-      } })),
-      field('Fecha', colSelect('date')),
-      field('Concepto', colSelect('description')),
-      field('Importe', colSelect('amount')),
-      field('Saldo (opcional)', colSelect('balance', true)),
-      field('Categoría del banco (opcional)', colSelect('category', true)),
-      field('Subcategoría del banco (opcional)', colSelect('subcategory', true)),
-      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: draft.invert, onchange: (e) => { draft.invert = e.target.checked; render(); } }), 'Los gastos vienen en positivo (invertir signo)')),
+    field('Cuenta destino', h('select', { onchange: (e) => { draft.accountId = e.target.value; render(); } },
+      state.accounts.map((a) => h('option', { value: a.id, selected: a.id === draft.accountId }, a.name)))),
+    h('div', { class: `flash ${good ? 'ok' : 'warn'}` }, h('strong', {}, CONF_LABEL[draft.confidence] || ''), h('br'), h('small', {}, detected),
+      draft.notes.length ? h('ul', { class: 'plain small' }, draft.notes.map((n) => h('li', {}, n))) : null),
+    h('details', { open: !good || draft.edited }, h('summary', {}, 'Ajustar columnas a mano'),
+      h('div', { class: 'grid2' },
+        field('Fila de cabecera (0 = sin cabecera)', h('input', { type: 'number', min: 0, max: draft.rows.length, value: draft.headerRow + 1, onchange: (e) => {
+          draft.headerRow = Math.max(-1, Math.min(draft.rows.length - 1, Number(e.target.value) - 1));
+          draft.edited = true; render();
+        } })),
+        field('Fecha', colSelect('date')),
+        field('Formato de fecha', h('select', { onchange: (e) => setMap('dateOrder', e.target.value) },
+          h('option', { value: 'dmy', selected: m.dateOrder !== 'mdy' }, 'día/mes/año'),
+          h('option', { value: 'mdy', selected: m.dateOrder === 'mdy' }, 'mes/día/año'))),
+        field('Concepto', colSelect('description')),
+        field('Importe', h('select', { onchange: (e) => {
+          const v = e.target.value;
+          if (v === 'split') { m.amount = -1; if (m.debit < 0 && m.credit < 0) { m.debit = 0; m.credit = 0; } }
+          else { m.amount = Number(v); m.debit = -1; m.credit = -1; }
+          draft.edited = true; render();
+        } },
+          h('option', { value: -1, selected: m.amount < 0 && !split, disabled: true }, 'Elige…'),
+          labels.map((c, i) => h('option', { value: i, selected: m.amount === i }, c)),
+          h('option', { value: 'split', selected: split }, 'Cargos y abonos en columnas separadas'))),
+        split ? field('Cargos (gastos)', colSelect('debit', true)) : null,
+        split ? field('Abonos (ingresos)', colSelect('credit', true)) : null,
+        !split ? field('Signo D/C (opcional)', colSelect('sign', true)) : null,
+        field('Saldo (opcional)', colSelect('balance', true)),
+        field('Categoría del banco (opcional)', colSelect('category', true)),
+        field('Subcategoría del banco (opcional)', colSelect('subcategory', true)),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!m.invert, onchange: (e) => setMap('invert', e.target.checked) }), 'Los gastos vienen en positivo (invertir signo)')),
+      h('p', { class: 'muted small' }, 'Lo que cambies aquí se recuerda para la próxima vez que importes un archivo con este mismo formato.')),
     h('p', {}, `${parsed.items.length} movimientos válidos`, parsed.skipped ? `, ${parsed.skipped} filas ignoradas` : '', '.'),
     h('ul', { class: 'plain small' },
       h('li', { class: 'row' }, h('span', {}, 'Nuevos'), h('strong', {}, parsed.items.filter((t) => t.status === 'new').length)),
@@ -1760,16 +1809,17 @@ function importCard() {
 }
 
 function buildImport(draft) {
-  const { date, description, amount, balance, category, subcategory } = draft.mapping;
+  const m = draft.mapping;
+  const { date, description, balance, category, subcategory } = m;
   const items = [];
   let skipped = 0;
   const occ = new Map();
+  if (date < 0) return { items, skipped: draft.rows.length, chain: null };
   for (const row of draft.rows.slice(draft.headerRow + 1)) {
-    const d = parseDate(row[date]);
-    let a = parseAmount(row[amount]);
-    const desc = String(row[description] ?? '').trim();
+    const d = parseDate(row[date], m.dateOrder);
+    const a = rowAmount(row, m);
+    const desc = description >= 0 ? String(row[description] ?? '').trim() : '';
     if (!d || a === null) { skipped++; continue; }
-    if (draft.invert) a = -a;
     const base = `${draft.accountId}|${d}|${a}|${words(desc)}`;
     const n = (occ.get(base) || 0) + 1;
     occ.set(base, n);
@@ -1856,6 +1906,11 @@ async function doImport(draft, parsed) {
   state.transactions = await db.getAll('transactions');
   goToLatestMonth();
   state.importDraft = null;
+  const profiles = { ...(state.meta.importProfiles || {}) };
+  if (draft.edited || Object.keys(profiles[draft.signature]?.mapping || {}).length) profiles[draft.signature] = { mapping: draft.mapping, headerRow: draft.headerRow, accountId: draft.accountId };
+  else profiles[draft.signature] = { accountId: draft.accountId, mapping: {} };
+  await setMeta('importProfiles', profiles);
+  await setMeta('lastImportAccount', draft.accountId);
   const skippedMaybe = parsed.items.filter((t) => t.status === 'maybe' && !draft.forced?.[t.hash]).length;
   flash(`Importados ${added} movimientos nuevos; ${list.length - added} ya estaban${skippedMaybe ? `; ${skippedMaybe} posibles duplicados descartados` : ''}.`);
 }
@@ -1864,38 +1919,88 @@ function isDescending(items) {
   return items.length > 1 && items[0].date > items[items.length - 1].date;
 }
 
+// ---------------------------------------------------------------- Copia en iCloud
+
+const BACKUP_PASS_KEY = 'copiaClave';
+const getBackupPass = () => { try { return localStorage.getItem(BACKUP_PASS_KEY) || ''; } catch { return ''; } };
+
+async function makeBackupFile(password) {
+  const text = await encryptJSON(await db.exportAll(), password);
+  const name = `finanzas-${todayISO()}.backup`;
+  return new File([text], name, { type: 'application/octet-stream' });
+}
+
+// Abre la hoja de compartir del iPhone con la copia ("Guardar en Archivos" → iCloud Drive).
+// Si iOS rechaza el aviso porque el cifrado tardó y se perdió el toque, devuelve 'retry' para pedir otro toque.
+async function deliverBackup(file) {
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: file.name }); }
+    catch (err) {
+      if (err.name === 'AbortError') return 'cancel';
+      if (err.name === 'NotAllowedError') return 'retry';
+      throw err;
+    }
+  } else {
+    const a = h('a', { href: URL.createObjectURL(file), download: file.name });
+    document.body.append(a); a.click(); a.remove();
+  }
+  await setMeta('lastBackup', new Date().toISOString());
+  return 'ok';
+}
+
+// Botón que crea la copia con la contraseña recordada y la manda a iCloud. Se usa en Ajustes y en el aviso del Resumen.
+function quickBackupButton(label = '☁️ Copiar ahora a iCloud') {
+  const btn = h('button', { type: 'button' }, label);
+  let ready = null;
+  btn.addEventListener('click', async () => {
+    try {
+      btn.disabled = true;
+      if (!ready) { btn.textContent = 'Cifrando…'; ready = await makeBackupFile(getBackupPass()); }
+      const r = await deliverBackup(ready);
+      btn.disabled = false;
+      if (r === 'retry') { btn.textContent = 'Copia lista: toca para guardarla en iCloud'; return; }
+      btn.textContent = label; ready = null;
+      if (r === 'ok') flash('Copia creada. Elige "Guardar en Archivos" → iCloud Drive para tenerla en la nube.');
+    } catch (err) { btn.disabled = false; btn.textContent = label; ready = null; flash(err.message, 'err'); }
+  });
+  return btn;
+}
+
 function backupCard() {
   const last = state.meta.lastBackup ? new Date(state.meta.lastBackup).toLocaleString('es-ES') : 'nunca';
+  const remembered = !!getBackupPass();
   let confirmRestore = false;
-  return card(h('h2', {}, 'Copia de seguridad cifrada'),
-    h('p', { class: 'muted' }, `Última copia: ${last}. Guarda el archivo en Archivos o iCloud. Sin la contraseña no se puede abrir, ni siquiera tú: apúntala en un sitio seguro.`),
-    h('form', { class: 'grid2', onsubmit: async (e) => {
-      e.preventDefault();
-      const d = formData(e.target);
-      if (d.p1.length < 10) return flash('Usa una contraseña de al menos 10 caracteres.', 'err');
-      if (d.p1 !== d.p2) return flash('Las contraseñas no coinciden.', 'err');
-      const text = await encryptJSON(await db.exportAll(), d.p1);
-      const blob = new Blob([text], { type: 'application/octet-stream' });
-      const name = `finanzas-${todayISO()}.backup`;
-      const file = new File([blob], name, { type: 'application/octet-stream' });
-      if (navigator.canShare && navigator.canShare({ files: [file] })) {
-        try { await navigator.share({ files: [file], title: name }); } catch (err) { if (err.name === 'AbortError') return; throw err; }
-      } else {
-        const a = h('a', { href: URL.createObjectURL(blob), download: name });
-        document.body.append(a); a.click(); a.remove();
-      }
-      await setMeta('lastBackup', new Date().toISOString());
-      flash('Copia creada.');
-    } },
-    field('Contraseña', h('input', { type: 'password', name: 'p1', autocomplete: 'new-password', required: true })),
-    field('Repite la contraseña', h('input', { type: 'password', name: 'p2', autocomplete: 'new-password', required: true })),
-    h('button', { type: 'submit' }, 'Crear copia')),
+  return card(h('h2', {}, 'Copia en iCloud'),
+    h('p', { class: 'muted' }, `Última copia: ${last}. La copia va cifrada con tu contraseña y se guarda en iCloud Drive desde la hoja de compartir del iPhone ("Guardar en Archivos" → iCloud Drive). Así la recuperas si cambias de móvil o borras Safari. Ni Apple ni nadie puede leerla sin la contraseña, tampoco tú si la olvidas: apúntala en un sitio seguro.`),
+    remembered ? h('div', {}, quickBackupButton(),
+      h('p', { class: 'muted small' }, 'Usa la contraseña recordada en este iPhone. ',
+        h('button', { type: 'button', class: 'link', onclick: () => { localStorage.removeItem(BACKUP_PASS_KEY); flash('Contraseña olvidada en este iPhone.'); } }, 'Olvidar contraseña'))) : null,
+    h('details', { open: !remembered }, h('summary', {}, remembered ? 'Copia con otra contraseña' : 'Crear copia'),
+      h('form', { class: 'grid2', onsubmit: async (e) => {
+        e.preventDefault();
+        const d = formData(e.target);
+        if (d.p1.length < 10) return flash('Usa una contraseña de al menos 10 caracteres.', 'err');
+        if (d.p1 !== d.p2) return flash('Las contraseñas no coinciden.', 'err');
+        const btn = e.target.querySelector('button[type=submit]');
+        let file = e.target._ready;
+        if (!file) { btn.textContent = 'Cifrando…'; file = await makeBackupFile(d.p1); }
+        if (e.target.remember.checked) localStorage.setItem(BACKUP_PASS_KEY, d.p1);
+        const r = await deliverBackup(file);
+        if (r === 'retry') { e.target._ready = file; btn.textContent = 'Copia lista: toca para guardarla en iCloud'; return; }
+        e.target._ready = null; btn.textContent = 'Crear copia';
+        if (r === 'ok') flash('Copia creada.');
+      } },
+      field('Contraseña', h('input', { type: 'password', name: 'p1', autocomplete: 'new-password', required: true })),
+      field('Repite la contraseña', h('input', { type: 'password', name: 'p2', autocomplete: 'new-password', required: true })),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'remember' }), 'Recordarla en este iPhone para hacer copias con un toque'),
+      h('button', { type: 'submit' }, 'Crear copia')),
+      h('p', { class: 'muted small' }, 'Si la recuerdas, queda guardada en este iPhone sin cifrar: quien abra la app en tu móvil podría hacer copias, pero la copia que está en iCloud sigue protegida. Activa el bloqueo con Face ID para cerrar ese hueco.')),
     h('details', {}, h('summary', {}, 'Restaurar una copia'),
       h('form', { class: 'grid2', onsubmit: async (e) => {
         e.preventDefault();
         const form = e.target;
         const file = form.file.files[0];
-        if (!file) return flash('Elige el archivo de copia.', 'err');
+        if (!file) return flash('Elige el archivo de copia (en Archivos → iCloud Drive).', 'err');
         if (!confirmRestore) { confirmRestore = true; form.querySelector('button').textContent = 'Pulsa otra vez: se sustituirán TODOS los datos actuales'; return; }
         try {
           const data = await decryptJSON(await file.text(), form.password.value);
@@ -1907,6 +2012,87 @@ function backupCard() {
       field('Archivo', h('input', { type: 'file', name: 'file' })),
       field('Contraseña', h('input', { type: 'password', name: 'password', required: true })),
       h('button', { type: 'submit', class: 'danger' }, 'Restaurar'))));
+}
+
+// ---------------------------------------------------------------- Seguridad (Face ID)
+
+function securityCard() {
+  const cfg = getLock();
+  const body = h('div', {});
+  const c = card(h('h2', {}, 'Bloqueo con Face ID'), body);
+  if (cfg) {
+    let confirmOff = false;
+    body.append(
+      h('p', {}, cfg.credId ? '✓ Activado con Face ID / Touch ID y código de respaldo.' : '✓ Activado con código (este dispositivo no ofrece Face ID a la web).'),
+      field('Bloquear al salir de la app', h('select', { onchange: (e) => { setDelay(Number(e.target.value)); flash('Guardado.'); } },
+        [[0, 'Al momento'], [1, 'Tras 1 minuto'], [5, 'Tras 5 minutos'], [15, 'Tras 15 minutos']].map(([v, l]) => h('option', { value: v, selected: (cfg.delayMin ?? 1) === v }, l)))),
+      h('form', { class: 'row', onsubmit: async (e) => {
+        e.preventDefault();
+        const pin = e.target.pin.value;
+        if (!confirmOff) { confirmOff = true; e.target.querySelector('button').textContent = 'Pulsa otra vez para desactivar'; return; }
+        try {
+          let ok = false;
+          if (pin) ok = await verifyPin(pin);
+          else if (cfg.credId) ok = await verifyBiometric();
+          if (!ok) { confirmOff = false; e.target.querySelector('button').textContent = 'Desactivar'; return flash('No se ha podido verificar.', 'err'); }
+          disableLock();
+          flash('Bloqueo desactivado.');
+        } catch (err) { flash(err.message, 'err'); }
+      } },
+      h('input', { name: 'pin', type: 'password', inputmode: 'numeric', placeholder: cfg.credId ? 'Código o Face ID' : 'Código', 'aria-label': 'Código actual' }),
+      h('button', { type: 'submit', class: 'secondary' }, 'Desactivar')));
+    return c;
+  }
+  body.append(
+    h('p', { class: 'muted' }, 'Pide Face ID (o Touch ID) al abrir la app y al volver a ella, y tapa los importes en el selector de apps. El código de 4 a 8 cifras sirve si Face ID falla. Es un bloqueo de pantalla: los datos siguen en el móvil como ahora.'),
+    h('form', { class: 'grid2', onsubmit: async (e) => {
+      e.preventDefault();
+      const d = formData(e.target);
+      if (!/^\d{4,8}$/.test(d.pin)) return flash('El código debe tener de 4 a 8 cifras.', 'err');
+      if (d.pin !== d.pin2) return flash('Los códigos no coinciden.', 'err');
+      const bio = await biometricAvailable();
+      try {
+        await enableLock(d.pin, { useBiometric: bio, delayMin: 1 });
+        flash(bio ? 'Bloqueo activado. iOS guarda una "llave de acceso" de Mis finanzas en Contraseñas: no la borres o tendrás que usar el código.' : 'Bloqueo con código activado. Este navegador no ofrece Face ID a las webs.');
+      } catch (err) {
+        if (err.name === 'NotAllowedError') return flash('Has cancelado Face ID. Vuelve a intentarlo.', 'err');
+        flash(`No se ha podido activar Face ID (${err.message}).`, 'err');
+      }
+    } },
+    field('Código de respaldo', h('input', { name: 'pin', type: 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: 8, required: true, autocomplete: 'new-password' })),
+    field('Repite el código', h('input', { name: 'pin2', type: 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: 8, required: true, autocomplete: 'new-password' })),
+    h('button', { type: 'submit' }, 'Activar bloqueo')));
+  return c;
+}
+
+// ---------------------------------------------------------------- Compartir la app
+
+// Cuando la app esté en la App Store, cambia esta dirección por la de su ficha (apps.apple.com/...).
+const APP_URL = 'https://42hprc9nm5-spec.github.io/mis-finanzas/';
+const SHARE_TEXT = 'Uso Mis finanzas para controlar gastos, deudas e hipoteca desde el móvil. Tus datos no salen del teléfono.';
+
+function shareCard() {
+  const u = encodeURIComponent(APP_URL);
+  const t = encodeURIComponent(SHARE_TEXT);
+  const both = encodeURIComponent(`${SHARE_TEXT} ${APP_URL}`);
+  const link = (ico, label, href) => h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, h('span', { class: 'ico', 'aria-hidden': 'true' }, ico), label);
+  return card(h('h2', {}, 'Recomendar la app'),
+    h('p', { class: 'muted' }, '¿Te resulta útil? Compártela. Solo se envía el enlace a la app: ninguno de tus datos.'),
+    navigator.share ? h('button', { type: 'button', class: 'wide', onclick: async () => {
+      try { await navigator.share({ title: 'Mis finanzas', text: SHARE_TEXT, url: APP_URL }); } catch { /* cancelado */ }
+    } }, 'Compartir…') : null,
+    h('div', { class: 'share-grid' },
+      link('💬', 'WhatsApp', `https://wa.me/?text=${both}`),
+      link('✈️', 'Telegram', `https://t.me/share/url?url=${u}&text=${t}`),
+      link('🗨️', 'Mensajes', `sms:&body=${both}`),
+      link('✉️', 'Correo', `mailto:?subject=${encodeURIComponent('Te recomiendo Mis finanzas')}&body=${both}`),
+      link('𝕏', 'X', `https://twitter.com/intent/tweet?text=${t}&url=${u}`),
+      link('📘', 'Facebook', `https://www.facebook.com/sharer/sharer.php?u=${u}`),
+      link('💼', 'LinkedIn', `https://www.linkedin.com/sharing/share-offsite/?url=${u}`),
+      h('button', { type: 'button', onclick: async () => {
+        try { await navigator.clipboard.writeText(APP_URL); flash('Enlace copiado.'); } catch { flash(APP_URL); }
+      } }, h('span', { class: 'ico', 'aria-hidden': 'true' }, '🔗'), 'Copiar enlace')),
+    h('p', { class: 'muted small' }, '"Compartir…" abre el menú del iPhone, que incluye además Instagram, Signal, AirDrop y el resto de apps que tengas.'));
 }
 
 function appearanceCard() {
@@ -2061,7 +2247,8 @@ function aboutCard() {
   return card(h('h2', {}, 'Privacidad'),
     h('p', { class: 'muted' }, 'Todos los datos se guardan solo en este navegador del móvil (IndexedDB). La app no tiene servidor ni envía datos a ningún sitio. ',
       'La lectura de tiques se hace en el propio iPhone. El dictado usa el reconocimiento de voz de Apple (el mismo que el micrófono del teclado). ',
-      `Almacenamiento persistente: ${state.meta.persisted ? 'concedido' : 'no confirmado'}.`));
+      `Almacenamiento persistente: ${state.meta.persisted ? 'concedido' : 'no confirmado'}. `,
+      h('a', { href: 'privacy.html', target: '_blank', rel: 'noopener' }, 'Política de privacidad')));
 }
 
 // Estado del modo sin conexión y descarga del lector de tiques.
@@ -2146,6 +2333,8 @@ async function start() {
     await load();
     state.meta.persisted = await db.requestPersistence();
     goToLatestMonth();
+    watchVisibility();
+    if (getLock()) await showLock();
   } catch (err) {
     document.getElementById('main').textContent = `No se puede abrir el almacenamiento local: ${err.message}`;
     return;

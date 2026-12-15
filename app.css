@@ -329,3 +329,19 @@ button.clip { padding: 0 4px; font-size: 1rem; }
 .month .kpis > div { border: 0; }
 .bigvalue { display: flex; flex-direction: column; margin: 4px 0 8px; }
 .bigvalue .money.big { font-size: 1.8rem; letter-spacing: -.02em; }
+
+/* Bloqueo con Face ID / código */
+#lock { position: fixed; inset: 0; z-index: 1000; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; }
+#lock[hidden] { display: none; }
+#lock img { border-radius: 18px; }
+#lock h2 { margin: 0; font-size: 1.15rem; }
+#lock form { display: flex; gap: 8px; }
+#lock form[hidden] { display: none; }
+#lock input { width: 9em; text-align: center; letter-spacing: .3em; }
+#lock .lock-msg { min-height: 1.2em; color: var(--neg); margin: 0; }
+body.locked > header, body.locked > main, body.locked > nav, body.locked > #fab,
+body.covered > header, body.covered > main, body.covered > nav, body.covered > #fab { visibility: hidden; }
+/* Compartir */
+.share-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+.share-grid a, .share-grid button { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 4px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--text); text-decoration: none; font-size: .75rem; font-weight: 500; }
+.share-grid .ico { font-size: 1.4rem; line-height: 1; }
